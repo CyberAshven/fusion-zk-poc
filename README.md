@@ -1,1 +1,1 @@
-Simulates a zero knowledge blame mechnaism for a future version of Cash Fusion using Fiat–Shamir non interactive proofs with schnorr OR mechanism.
+Simulates a zero knowledge blame mechnaism for a future version of Cash Fusion using Fiat–Shamir non interactive proofs with schnorr OR mechanism.  Components used here are generic strings, not actual BCH transaction components.
