@@ -182,13 +182,49 @@ def bases(rid,i):
     return (mul(scalar(b"identifier",rid,i.encode())),mul(i.value),
             i.P,hp(b"image",i.P))
 
+"""
 def reconstruct(row,base,branch):
     c,u,v,w=branch
     mG,aG,P,B=base
+    return 0
     return (sub(mul(u,H),mul(c,sub(row.C,mG)))+
             sub(mul(v,H),mul(c,sub(row.A,aG)))+
             sub(mul(w),mul(c,P))+
             sub(mul(w,B),mul(c,row.image)))
+            
+"""            
+def reconstruct(row, base, branch):
+    c, u, v, w = branch
+    mG, aG, P, B = base
+
+    print("\n========== RECONSTRUCT ==========")
+
+    print("c =", c)
+    print("u =", u)
+    print("v =", v)
+    print("w =", w)
+
+    print("C     =", row.C.hex())
+    print("A     =", row.A.hex())
+    print("image =", row.image.hex())
+
+    print("mG =", mG.hex())
+    print("aG =", aG.hex())
+    print("P  =", P.hex())
+    print("B  =", B.hex())
+
+    T1 = sub(mul(u,H), mul(c,sub(row.C,mG)))
+    T2 = sub(mul(v,H), mul(c,sub(row.A,aG)))
+    T3 = sub(mul(w), mul(c,P))
+    T4 = sub(mul(w,B), mul(c,row.image))
+
+    print("T1 =", T1.hex())
+    print("T2 =", T2.hex())
+    print("T3 =", T3.hex())
+    print("T4 =", T4.hex())
+
+    return T1 + T2 + T3 + T4
+
 
 def prove_or(context,pairs,j,secret):
     """Each candidate is (registered slot, public component bases).
