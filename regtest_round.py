@@ -45,7 +45,8 @@ def encode(kind, c):
     """c is a coin: salt, and txid (in wire order), n, key and amount, or script and amount."""
     raw = lambda name: bytes.fromhex(c[name])
     if kind == "input":
-        return data(1, raw("salt")) + data(2, data(1, raw("txid")) + number(2, c["n"]) + data(3, raw("key")) + number(4, c["amount"]))
+        coin = data(1, raw("txid")) + number(2, c["n"]) + data(3, raw("key")) + number(4, c["amount"])
+        return data(1, raw("salt")) + data(2, coin)
     if kind == "output":
         return data(1, raw("salt")) + data(3, data(1, raw("script")) + number(2, c["amount"]))
     return data(1, raw("salt")) + data(4, b"")
@@ -86,9 +87,11 @@ def slow_ripemd160(b):
     mix = (lambda x, y, z: x ^ y ^ z, lambda x, y, z: x & y | ~x & z, lambda x, y, z: (x | ~y & M) ^ z,
            lambda x, y, z: x & z | y & ~z, lambda x, y, z: x ^ (y | ~z & M))
     sides = (("0123456789abcdef74d1a6f3c0952eb83ae49f812706db5c19ba08c4d37fe56240597c2ae138b6fd",
-              "befc5879bdef6798768db97f7cf9b7dcbd67e9dfe8d65c75bcefef989e56865c9f5b68dc5cdeb856", (0, 0x5a827999, 0x6ed9eba1, 0x8f1bbcdc, 0xa953fd4e), mix),
+              "befc5879bdef6798768db97f7cf9b7dcbd67e9dfe8d65c75bcefef989e56865c9f5b68dc5cdeb856",
+              (0, 0x5a827999, 0x6ed9eba1, 0x8f1bbcdc, 0xa953fd4e), mix),
              ("5e7092b4d6f81a3c6b370d5aef8c4912f5137e69b8c2a04d86413bf05c2d97aecfa4158762de039b",
-              "899bdff5778beec69df7c89b77c76fdb97fb866ecd5edd75f58bee6e69c9c5f885c9c5e68d65fdbb", (0x50a28be6, 0x5c4dd124, 0x6d703ef3, 0x7a6d76e9, 0), mix[::-1]))
+              "899bdff5778beec69df7c89b77c76fdb97fb866ecd5edd75f58bee6e69c9c5f885c9c5e68d65fdbb",
+              (0x50a28be6, 0x5c4dd124, 0x6d703ef3, 0x7a6d76e9, 0), mix[::-1]))
     H = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0]
     b += b"\x80" + bytes(-(len(b) + 9) % 64) + le(len(b) * 8, 8)
     for at in range(0, len(b), 64):
@@ -118,7 +121,8 @@ class Transaction:
     def __init__(self, coins, outs, session):
         self.coins = coins
         self.spots = [bytes.fromhex(c["txid"]) + le(c["n"], 4) for c in coins]
-        self.outs = [output(0, b"\x6a\x04FUZ\x00\x20" + sha(session))] + [output(c["amount"], bytes.fromhex(c["script"])) for c in outs]
+        self.outs = [output(0, b"\x6a\x04FUZ\x00\x20" + sha(session))]
+        self.outs += [output(c["amount"], bytes.fromhex(c["script"])) for c in outs]
         self.spent = [output(c["amount"], lock(bytes.fromhex(c["key"]))) for c in coins]
     def message(self, i, flag):
         """What the owner of input i signs. With 0x61 (SIGHASH_UTXOS) that includes all the coins that are spent."""
@@ -127,14 +131,16 @@ class Transaction:
                        + hash256(b"\xff"*4 * len(self.spots)) + self.spots[i] + script + self.spent[i][:8] + b"\xff"*4
                        + hash256(b"".join(self.outs)) + le(0, 4) + le(flag, 4))
     def finished(self, sigs, flag):
-        ins = [spot + b"\x64\x41" + sig + bytes([flag]) + b"\x21" + bytes.fromhex(c["key"]) + b"\xff"*4 for spot, c, sig in zip(self.spots, self.coins, sigs)]
+        ins = [spot + b"\x64\x41" + sig + bytes([flag]) + b"\x21" + bytes.fromhex(c["key"]) + b"\xff"*4
+               for spot, c, sig in zip(self.spots, self.coins, sigs)]
         return le(2, 4) + count(len(ins)) + b"".join(ins) + count(len(self.outs)) + b"".join(self.outs) + le(0, 4)
 
 class Node:
     def __init__(self, port, auth): self.port, self.auth = port, auth
     def __call__(self, method, *params):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
-        c.request("POST", "/", json.dumps({"id": 0, "method": method, "params": params}), {"Authorization": "Basic " + r.b64(self.auth.encode())})
+        c.request("POST", "/", json.dumps({"id": 0, "method": method, "params": params}),
+                  {"Authorization": "Basic " + r.b64(self.auth.encode())})
         answer = json.loads(c.getresponse().read(), parse_float=decimal.Decimal); c.close()
         if answer["error"]:
             raise RuntimeError(answer["error"]["message"])
@@ -143,7 +149,8 @@ class Node:
 class Player(r.Player):
     def __init__(self, a):
         super().__init__(a); given = json.loads(os.environ["FUSION_NODE"])
-        self.node, self.flag, self.purse, self.known, self.tried = Node(given["port"], given["auth"]), given["flag"], [], {}, {}
+        self.node, self.flag = Node(given["port"], given["auth"]), given["flag"]
+        self.purse, self.known, self.tried = [], {}, {}
 
     def coins(self):
         """Coins from the node, outputs to new keys, and blanks for the rest."""
@@ -161,11 +168,14 @@ class Player(r.Player):
         left, parts = sum(worth("input", c) for _, c in have), []
         for more in reversed(range(rnd.randint(1, min(3, self.slots - len(have))))):
             parts.append(rnd.randint(DUST + OUT, left - more * (DUST + OUT)) if more else left); left -= parts[-1]
-        entries = [("input", d, c) for d, c in have] + [("output", None, {"script": lock(compressed(rnd.randrange(1, N))).hex(), "amount": v - OUT}) for v in parts]
+        fresh = lambda: lock(compressed(rnd.randrange(1, N))).hex()
+        entries = [("input", d, c) for d, c in have]
+        entries += [("output", None, {"script": fresh(), "amount": v - OUT}) for v in parts]
         entries += [("blank", None, {})] * (self.slots - len(entries)); result = []
         for kind, d, c in entries:
             c, x = {"salt": secrets.token_hex(32), **c}, poc.rand()
-            item = poc.Component(kind, name_of(kind, c), worth(kind, c), poc.mul(x), bytes.fromhex(c["key"])[1:] if d else b"")
+            item = poc.Component(kind, name_of(kind, c), worth(kind, c), poc.mul(x),
+                                 bytes.fromhex(c["key"])[1:] if d else b"")
             if d:
                 c["own"] = sign(d, self.claim(item)).hex()
             self.known[item.digits] = c
@@ -183,10 +193,12 @@ class Player(r.Player):
             ok = item.digits == name_of(item.kind, c) and item.value == worth(item.kind, c) and len(c["salt"]) == 64
             if item.kind == "input":
                 pub = bytes.fromhex(c["key"])
-                ok = ok and pub[1:] == item.spend and len(c["txid"]) == 64 and 0 <= c["n"] < 2**32 and signed(pub, self.claim(item), bytes.fromhex(c["own"]))
+                ok = ok and pub[1:] == item.spend and len(c["txid"]) == 64 and 0 <= c["n"] < 2**32 \
+                    and signed(pub, self.claim(item), bytes.fromhex(c["own"]))
             elif item.kind == "output":
                 script = bytes.fromhex(c["script"])
-                ok = ok and c["amount"] >= DUST and len(script) == 25 and script[:3] == b"\x76\xa9\x14" and script[23:] == b"\x88\xac"
+                ok = ok and c["amount"] >= DUST and len(script) == 25 \
+                    and script[:3] == b"\x76\xa9\x14" and script[23:] == b"\x88\xac"
         except r.UNREADABLE:
             return False
         if ok:
@@ -210,7 +222,8 @@ class Player(r.Player):
 
     def transaction(self, items, tx):
         inputs = [i for i in items if i.kind == "input"]
-        return {i.digits: n for n, i in enumerate(inputs)}, Transaction([self.known[i.digits] for i in inputs], [self.known[i.digits] for i in items if i.kind == "output"], tx)
+        outs = [self.known[i.digits] for i in items if i.kind == "output"]
+        return {i.digits: n for n, i in enumerate(inputs)}, Transaction([self.known[i.digits] for i in inputs], outs, tx)
 
     def sign(self, s, items, tx):
         place, whole = self.transaction(items, tx)
@@ -219,20 +232,24 @@ class Player(r.Player):
     def signed(self, item, sig, items, tx):
         if (item.digits, sig) not in self.tried:
             place, whole = self.transaction(items, tx)
-            self.tried[item.digits, sig] = signed(bytes.fromhex(self.known[item.digits]["key"]), whole.message(place[item.digits], self.flag), sig)
+            self.tried[item.digits, sig] = signed(bytes.fromhex(self.known[item.digits]["key"]),
+                                                  whole.message(place[item.digits], self.flag), sig)
         return self.tried[item.digits, sig]
 
     def signable(self, items, tx, sigs): return tuple(i for i in items if i.kind != "input" or i.digits in sigs)
 
     def send(self, items, tx, sigs):
-        place, whole = self.transaction(items, tx); raw = whole.finished([sigs[d] for d in place], self.flag); txid = hash256(raw)[::-1].hex()
+        place, whole = self.transaction(items, tx)
+        raw = whole.finished([sigs[d] for d in place], self.flag)
+        txid = hash256(raw)[::-1].hex()
         try:
             self.node("sendrawtransaction", raw.hex())
         except RuntimeError as why:
             if "already" not in str(why):
                 raise SystemExit(f"stopped: the node refused the transaction, {why}")
         self.say(f"the node accepted transaction {txid}")
-        return {"txid": txid, "inputs": len(place), "outputs": len(whole.outs) - 1, "bytes": len(raw), "fee": sum(c["amount"] for c in whole.coins) - sum(int.from_bytes(o[:8], "little") for o in whole.outs)}
+        return {"txid": txid, "inputs": len(place), "outputs": len(whole.outs) - 1, "bytes": len(raw),
+                "fee": sum(c["amount"] for c in whole.coins) - sum(int.from_bytes(o[:8], "little") for o in whole.outs)}
 
 def start(a):
     """A new regtest node, a round, and a block. The block has the fusion if the round was complete, and nothing if not."""
@@ -241,7 +258,8 @@ def start(a):
         sys.exit("bitcoind not found, give its place with --bitcoind")
     folder = tempfile.mkdtemp(prefix="fusion-regtest-")
     with socket.create_server(("127.0.0.1", 0)) as s: port = s.getsockname()[1]
-    process = subprocess.Popen([program, "-regtest", f"-datadir={folder}", f"-rpcport={port}", "-server", "-listen=0", "-printtoconsole=0"])
+    process = subprocess.Popen([program, "-regtest", f"-datadir={folder}", f"-rpcport={port}", "-server", "-listen=0",
+                                "-printtoconsole=0"])
     try:
         for _ in range(120):
             time.sleep(0.5)
@@ -250,18 +268,22 @@ def start(a):
             except (OSError, RuntimeError, ValueError): pass
         else: sys.exit("the node did not start")
         mine = node("getnewaddress"); node("generatetoaddress", 101, mine)
-        print(f"regtest node {node('getnetworkinfo')['subversion']}, block {node('getblockcount')}, signing with 0x{0x61 if a.utxos else 0x41:x}", flush=True)
+        print(f"regtest node {node('getnetworkinfo')['subversion']}, block {node('getblockcount')}, "
+              f"signing with 0x{0x61 if a.utxos else 0x41:x}", flush=True)
         os.environ["FUSION_NODE"] = json.dumps({"port": port, "auth": auth, "flag": 0x61 if a.utxos else 0x41})
         def after(results):
-            block, rounds = node("getblock", node("generatetoaddress", 1, mine)[0]), lambda *more: {(tuple(x.get("players", ())), *map(x.get, more)) for x in results}
+            block = node("getblock", node("generatetoaddress", 1, mine)[0])
+            rounds = lambda *more: {(tuple(x.get("players", ())), *map(x.get, more)) for x in results}
             found = {x["txid"]: x for x in results if x.get("txid")}
             deep = {txid: (node("gettxout", txid, 1) or {"confirmations": 0})["confirmations"] for txid in found}
             for txid, x in found.items():
-                print(f"block {block['height'] + 1 - deep[txid]} has the fusion {txid}: {x['inputs']} inputs, {x['outputs']} outputs, {x['bytes']} bytes, {x['fee']} satoshis fee"
+                print(f"block {block['height'] + 1 - deep[txid]} has the fusion {txid}: {x['inputs']} inputs, "
+                      f"{x['outputs']} outputs, {x['bytes']} bytes, {x['fee']} satoshis fee"
                       if deep[txid] else f"the fusion {txid} is in NO block")
             if not found:
                 print(f"block {block['height']} has no fusion, {len(block['tx']) - 1} transactions besides the reward")
-            return all(deep.values()) and len(rounds("txid")) == len(rounds()) and all(x["outcome"].startswith("COMPLETE") == bool(x.get("txid")) for x in results)
+            return all(deep.values()) and len(rounds("txid")) == len(rounds()) \
+                and all(x["outcome"].startswith("COMPLETE") == bool(x.get("txid")) for x in results)
         return r.launch(a, __file__, after)
     finally:
         try: node("stop")

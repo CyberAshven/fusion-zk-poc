@@ -21,7 +21,9 @@ src = src.replace(a, "        if hook(e, q, subs): return False\n" + a)
 a = " if kept.get(name) != e else []"; assert src.count(a) == 1
 if case == "flood": src = src.replace(a, "")        # this relay passes on every repeat
 order, start, victim, blind = [], [0], [None], set()
-a = "                msg = ws.recv()\n"; assert src.count(a) == 1; src = src.replace(a, a + "                stall(ws, subs, msg)\n")
+a = "                msg = ws.recv()\n"
+assert src.count(a) == 1
+src = src.replace(a, a + "                stall(ws, subs, msg)\n")
 lost, dead, loss, reached = [0, 0], [None], float(os.environ.get("LOSS", "0.3")), {}
 def owner(q, subs):
     """The connection behind a query, and who listens on it."""
@@ -69,17 +71,26 @@ while time.time() % wave > 6: time.sleep(0.1)
 start[0] = (int(time.time()) // wave + 1) * wave; name = secrets.token_hex(6); out = [[] for _ in range(5)]
 def play(n):
     time.sleep(1.5 * n)
-    p = subprocess.Popen([sys.executable, "-u", os.environ.get("SCRIPT", "nostr_round.py"), "--join", name, "--wave", str(wave), "--work", str(work), "--slots", "5", "--jitter", "1", "--wait", "30" if case == "dead" else "8", "--relay", relay], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    timer = threading.Timer(start[0] + (75 if case in ("hide", "late", "flood") else 150) - time.time(), p.kill); timer.start()
+    p = subprocess.Popen([sys.executable, "-u", os.environ.get("SCRIPT", "nostr_round.py"), "--join", name, "--wave",
+                          str(wave), "--work", str(work), "--slots", "5", "--jitter", "1", "--wait",
+                          "30" if case == "dead" else "8", "--relay", relay], stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True)
+    timer = threading.Timer(start[0] + (75 if case in ("hide", "late", "flood") else 150) - time.time(), p.kill)
+    timer.start()
     for l in p.stdout:
         if case == "still" and n == 1 and "have their proofs ready" in l:
-            p.send_signal(signal.SIGSTOP); print("still: player 2 stands still for 8 seconds", flush=True); time.sleep(8); p.send_signal(signal.SIGCONT)
+            p.send_signal(signal.SIGSTOP)
+            print("still: player 2 stands still for 8 seconds", flush=True)
+            time.sleep(8)
+            p.send_signal(signal.SIGCONT)
         out[n].append((time.time() - start[0], l.rstrip()))
     timer.cancel()
 def flood():
     ws = r.Socket.connect(relay, 0); time.sleep(8); pool, turn = "zk-fusion-demo-" + name, start[0] // wave; sent = 0
     for n in range(300):
-        e = r.make_event(r.Key(), r.NOTE, [["t", pool]], json.dumps({"players": 10, "slots": 5, "memory": n})); ws.send(["EVENT", e]); sent += 1
+        e = r.make_event(r.Key(), r.NOTE, [["t", pool]], json.dumps({"players": 10, "slots": 5, "memory": n}))
+        ws.send(["EVENT", e])
+        sent += 1
     good = r.Socket.connect(relay, 0); good.send(["REQ", "x", {"kinds": [r.NOTE], "#t": [pool]}]); got = []
     good.sock.settimeout(2)
     try:
@@ -90,12 +101,17 @@ def flood():
     for e in got:
         for n in range(50): ws.send(["EVENT", e]); sent += 1
     print(f"flood: {sent} notes sent, {len(got)} good ones repeated", flush=True)
-ts = [threading.Thread(target=play, args=(n,)) for n in range(5)] + ([threading.Thread(target=flood)] if case == "flood" else [])
+ts = [threading.Thread(target=play, args=(n,)) for n in range(5)] + ([threading.Thread(target=flood)] if case == "flood"
+                                                                     else [])
 for t in ts: t.start()
 for t in ts: t.join()
 for n, o in enumerate(out):
     x = next((json.loads(l[7:]) for _, l in o if l.startswith("RESULT ")), None)
-    print(f"{case} | player {n + 1}{' (the one whose note was held back)' if x and x['me'] == victim[0] or not x and case == 'late' else ''}: " + (f"wave {x['wave'] * wave - start[0]:+d} s, {x['outcome']} with {len(x['players'])}, {x['seconds']} s" if x else f"no round, last line: {o[-1][1][9:] if o else ''}"))
-if case == "lossy": print(f"{lost[0]} of {lost[1]} deliveries were lost, {sum(not n for n in reached.values())} of {len(reached)} components and signatures reached nobody")
+    held = " (the one whose note was held back)" * bool(x and x["me"] == victim[0] or not x and case == "late")
+    print(f"{case} | player {n + 1}{held}: " + (f"wave {x['wave'] * wave - start[0]:+d} s, {x['outcome']} with "
+          f"{len(x['players'])}, {x['seconds']} s" if x else f"no round, last line: {o[-1][1][9:] if o else ''}"))
+if case == "lossy":
+    print(f"{lost[0]} of {lost[1]} deliveries were lost, {sum(not n for n in reached.values())} of {len(reached)} "
+          "components and signatures reached nobody")
 if case in ("lossy", "dead", "slow", "control", "still"):
     longest = max(out, key=len); print("\n".join(f"  {t:+6.1f} {l}" for t, l in longest if not l.startswith("RESULT")))

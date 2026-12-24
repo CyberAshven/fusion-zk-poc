@@ -390,7 +390,8 @@ def built_in_relay():
                 msg = ws.recv()
                 if msg[0] == "REQ":
                     with lock:
-                        for k in [k for k, e in kept.items() if 20000 <= e["kind"] < 30000 and e["created_at"] < time.time() - 300]:
+                        for k in [k for k, e in kept.items() if 20000 <= e["kind"] < 30000
+                                  and e["created_at"] < time.time() - 300]:
                             del kept[k]     # strfry keeps these for 5 minutes too
                         subs[ws, msg[1]] = msg[2]; old = [e for e in kept.values() if wanted(e, msg[2])]
                     for e in old:
@@ -405,7 +406,8 @@ def built_in_relay():
                     ws.out.put(["OK", e["id"], True, ""])
                     with lock:
                         name = e["pubkey"] if 10000 <= e["kind"] < 20000 else e["id"]
-                        now = [who for who, q in subs.items() if wanted(e, q)] if kept.get(name) != e else []   # strfry does not repeat either
+                        # strfry does not repeat either
+                        now = [who for who, q in subs.items() if wanted(e, q)] if kept.get(name) != e else []
                         kept[name] = e
                     for other, sid in now:
                         other.out.put(["EVENT", sid, e])
@@ -492,7 +494,8 @@ class Player:
                 ws.sock.settimeout(QUIET)       # beat() asks for a sign of life every 5 seconds
                 old, self.named[line] = self.named.get(line), ws
                 for name, what in self.asks(lane):
-                    if old and name in ("round", "large"):      # what may be missing. An anonymous message can say 20 seconds less
+                    # what may be missing. An anonymous message can say 20 seconds less
+                    if old and name in ("round", "large"):
                         what = {**what, "since": int(old.fine - 60 if name == "large" else time.time() - 20)}
                     ws.out.put(["REQ", name, what])
                 for message in self.note if not lane else []:
@@ -573,7 +576,8 @@ class Player:
             for line, ws in list(self.named.items()):
                 if ws.asked is None:
                     ws.before, ws.asked = ws.moved, time.time(); ws.out.put(None)
-                elif not ws.replaced and (took := time.time() - ws.asked) > ws.patience and ws.moved - ws.before < SLOW * took:
+                elif not ws.replaced and (took := time.time() - ws.asked) > ws.patience \
+                        and ws.moved - ws.before < SLOW * took:
                     ws.replaced = True; url, lane = (line, 0) if type(line) is str else line
                     self.refuse(url, "slow connection, dialing a new one")
                     threading.Thread(target=self.listen, args=(url, lane), daemon=True).start()
@@ -584,7 +588,8 @@ class Player:
 
     def sealed(self, key, body, past=0, lane=None):
         lane = self.lane(body) if lane is None else lane
-        return make_event(key, KIND, [["p", self.rooms[lane - 1] if lane else self.room]], encrypt(self.round, dump(body)), past)
+        room = self.rooms[lane - 1] if lane else self.room
+        return make_event(key, KIND, [["p", room]], encrypt(self.round, dump(body)), past)
 
     def nameless(self, body):
         """An anonymous event. Its time is one of a few that all players use, or it would show whose clock is a
@@ -728,7 +733,8 @@ class Player:
                     return group, secrets.token_bytes(32)
                 if now - since > self.margin / 2 + self.wait:
                     self.gone.add(first(group))
-                    self.say(f"player {group.index(first(group)) + 1} was picked to send the key but is silent, picking again")
+                    self.say(f"player {group.index(first(group)) + 1} was picked to send the key but is silent, "
+                             "picking again")
             try:
                 self.read(self.news(0.25))
             except (queue.Empty, *UNREADABLE):
@@ -748,7 +754,8 @@ class Player:
             who, when, note = self.opened(event)
             memory = note.pop("memory", 0)
             good = self.turn_of(when) == self.turn and note == {"players": self.size, "slots": self.slots} and \
-                (not self.work or type(memory) is int and memory_work(self.pool, self.wave, self.turn, who, memory) >= MEMORY_BITS)
+                (not self.work or type(memory) is int
+                 and memory_work(self.pool, self.wave, self.turn, who, memory) >= MEMORY_BITS)
             self.checked[mark(event)] = who if good else None, when
         who, when = self.checked[mark(event)]
         return who if self.timely(when) else None
@@ -766,7 +773,8 @@ class Player:
             if self.hidden:
                 event = wrap(self.key, self.boxes()[0].pub, note, WRAP, [["expiration", str(start + 3600)]], 2, self.work)
             else:
-                event = make_event(self.key, NOTE, [["t", self.pool], ["expiration", str(start + FRESH)]], json.dumps(note), 0, self.work)
+                event = make_event(self.key, NOTE, [["t", self.pool], ["expiration", str(start + FRESH)]], json.dumps(note),
+                                   0, self.work)
             if self.counts(event) and time.time() < start - self.cutoff / 2:
                 break       # otherwise the work took too long for this wave
         self.notes, self.note = {self.me: event}, [["EVENT", event]]
@@ -784,7 +792,8 @@ class Player:
 
     def fair(self, who, names, notes):
         """Whether to accept a round key: from the right player, for a list in which every note counts."""
-        if not (self.me in names and who == first(names) and self.least <= len(names) <= self.size) or self.gone & set(names):
+        if self.me not in names or who != first(names) or self.gone & set(names) \
+                or not self.least <= len(names) <= self.size:
             return False
         if set(names) - self.notes.keys():      # a note that came late or not at all, so look at the copy
             for event in notes[:self.size]:
@@ -827,7 +836,8 @@ class Player:
                     return self.group, key
                 if now - since > self.margin / 2 + self.wait:
                     self.gone.add(first(group)); since = 0
-                    self.say(f"player {group.index(first(group)) + 1} was picked to send the key but is silent, picking again")
+                    self.say(f"player {group.index(first(group)) + 1} was picked to send the key but is silent, "
+                             "picking again")
             try:
                 self.read(self.news(0.25))
             except (queue.Empty, *UNREADABLE):
@@ -1004,7 +1014,8 @@ class Player:
     def agree(self, step, digest, each=lambda: None):
         if not self.same(step, digest, each):
             raise SystemExit(f"stopped: players do not agree on {step}")
-        self.say(f"all {len(self.names)} players " + ("have their proofs ready" if step == "proofs ready" else f"report the same {step}"))
+        self.say(f"all {len(self.names)} players "
+                 + ("have their proofs ready" if step == "proofs ready" else f"report the same {step}"))
 
     def settle(self, what, digest, have, each=lambda: None):
         """Agree, although messages can get lost. If the reports differ, everyone says what it has, and two
@@ -1081,7 +1092,8 @@ class Player:
             item, proof = pool.submit(s)
             packets.append({"t": "component", "kind": item.kind, "digits": item.digits, "value": item.value,
                             "P": item.P.hex(), "spend": item.spend.hex(), "proof": pack(proof), **self.detail(item)})
-        self.pump(lambda: all(any((url, lane) in self.named for url in self.relays) for lane in range(1, len(self.rooms) + 1)), 15)
+        self.pump(lambda: all(any((url, lane) in self.named for url in self.relays)
+                              for lane in range(1, len(self.rooms) + 1)), 15)
         self.agree("proofs ready", pool.root)
         self.together("proofs ready", "components")
         self.publish_anonymously(packets)
@@ -1120,7 +1132,8 @@ class Player:
         def signed():
             eligible[0] = self.signable(items, tx, valid())
             return sha(b"".join(i.encode() for i in eligible[0]))
-        self.settle("signatures", signed, lambda: {d: {"t": "signature", "digits": d, "sig": s.hex()} for d, s in valid().items()})
+        self.settle("signatures", signed,
+                    lambda: {d: {"t": "signature", "digits": d, "sig": s.hex()} for d, s in valid().items()})
         if eligible[0] == items:
             return self.finish("COMPLETE, no blame needed", [], self.send(items, tx, valid()))
         return self.finish("BLAME", self.ring("blame", tx, eligible[0], secret))
@@ -1133,8 +1146,9 @@ class Player:
         named = ", ".join(self.label(n) for n in missing)
         self.say(outcome + (f": no complete proof from {named}" if named else ""))
         self.troubles()
-        print("RESULT " + json.dumps({"me": self.me, "players": self.names, "outcome": outcome, "missing": missing, "seconds": round(time.time() - (self.turn * self.wave or self.start)), "wave": self.turn,
-              "sent": self.sent, "received_mib": round(self.bytes_in / 2**20, 2), "largest_event": self.largest, **facts}), flush=True)
+        print("RESULT " + json.dumps({"me": self.me, "players": self.names, "outcome": outcome, "missing": missing,
+              "seconds": round(time.time() - (self.turn * self.wave or self.start)), "wave": self.turn, "sent": self.sent,
+              "received_mib": round(self.bytes_in / 2**20, 2), "largest_event": self.largest, **facts}), flush=True)
         if self.states:     # somebody may have missed the last report, so wait until everyone is here
             self.mine["end"] = ["", 0]; self.report()
             self.keep(lambda: all("end" in self.states.get(n, ()) for n in self.names), self.wait)
@@ -1149,19 +1163,22 @@ def arrivals(a):
 
 def launch(a, script=__file__, after=lambda results: True):
     """Starts the players. They get the relays and a name for the pool, and nothing else."""
-    relays, cheat = a.relay or [built_in_relay()], next((c for c in ("withhold", "omit", "lie") if getattr(a, c, False)), None)
-    print(f"{a.players} players x {a.slots} slots, {f'a wave every {a.wave} s, ' if a.wave else ''}{'over Tor, ' if a.tor else ''}relays: "
-          + ", ".join(a.relay or ["built in"]), flush=True)
+    relays = a.relay or [built_in_relay()]
+    cheat = next((c for c in ("withhold", "omit", "lie") if getattr(a, c, False)), None)
+    print(f"{a.players} players x {a.slots} slots, {f'a wave every {a.wave} s, ' if a.wave else ''}"
+          f"{'over Tor, ' if a.tor else ''}relays: " + ", ".join(a.relay or ["built in"]), flush=True)
     if cheat:
-        print(f"one player will {cheat} {'about one coin' if cheat == 'lie' else 'one signature' if a.withhold else 'one component'}")
+        print(f"one player will {cheat} "
+              f"{'about one coin' if cheat == 'lie' else 'one signature' if a.withhold else 'one component'}")
     command = [sys.executable, "-u", os.path.abspath(script), "--join", secrets.token_hex(8)]
     for name in ("slots", "wait", "jitter", "tor_port", "wave", "work"):
         command += ["--" + name.replace("_", "-"), str(getattr(a, name))]
     command += ["--players", str(10 if a.wave else a.players)]
     command += [x for url in relays for x in ("--relay", url)] + ["--tor"]*a.tor + ["--hidden"]*a.hidden
     delays = arrivals(a) if a.wave else [0]*a.players
-    child = [subprocess.Popen(command + ["--arrive", str(delays[n])] + (["--cheat", "silent"] if a.silent else ["--cheat", cheat] if cheat and n == a.players - 1 else []),
-             text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) for n in range(a.players)]
+    cheats = lambda n: ["--cheat", "silent"] if a.silent else ["--cheat", cheat] if cheat and n == a.players - 1 else []
+    child = [subprocess.Popen(command + ["--arrive", str(delays[n])] + cheats(n), text=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT) for n in range(a.players)]
     print("output of one player:")
     out, shown = [], False
     for c in child:
@@ -1184,20 +1201,26 @@ def launch(a, script=__file__, after=lambda results: True):
         members = [r for r in results if (r.get("wave", 0), tuple(r.get("players", ()))) == group]
         verdicts = {(r["outcome"], tuple(r["missing"] or ())) for r in members}
         if a.wave and group[0]:
-            print(f"wave at {time.strftime('%H:%M:%S', time.gmtime(group[0] * a.wave))} UTC, {len(members)} players: ", end="")
-        print(f"{'every player reached the same result' if len(verdicts) == 1 else 'PLAYERS DISAGREE'}: {sorted(v[0] for v in verdicts)}")
+            print(f"wave at {time.strftime('%H:%M:%S', time.gmtime(group[0] * a.wave))} UTC, {len(members)} players: ",
+                  end="")
+        print(f"{'every player reached the same result' if len(verdicts) == 1 else 'PLAYERS DISAGREE'}: "
+              f"{sorted(v[0] for v in verdicts)}")
         if all("seconds" in r for r in members):
-            print(f"{max(r['seconds'] for r in members)} seconds{' after the start' if a.wave else ''}, {sum(r['sent'] for r in members)} events, largest "
-                  f"{max(r['largest_event'] for r in members)} bytes, {max(r['received_mib'] for r in members)} MiB received per player")
-        ok = ok and len(verdicts) == 1 and members[0]["missing"] == [accused] * (accused in group[1]) and len(members) == len(group[1])
+            print(f"{max(r['seconds'] for r in members)} seconds{' after the start' if a.wave else ''}, "
+                  f"{sum(r['sent'] for r in members)} events, largest {max(r['largest_event'] for r in members)} bytes, "
+                  f"{max(r['received_mib'] for r in members)} MiB received per player")
+        ok = ok and len(verdicts) == 1 and members[0]["missing"] == [accused] * (accused in group[1]) \
+            and len(members) == len(group[1])
     ok = after(results) and ok
     print("as expected" if ok else "NOT as expected")
     return 0 if ok else 1
 
 def main(kind=Player, script=__file__, options=lambda p: None, start=launch):
     sys.stdout.reconfigure(line_buffering=True)
-    p = argparse.ArgumentParser(description=sys.modules[kind.__module__].__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--players", type=int, help="3 if not given. With --join and --wave: the most in one group, 10 if not given")
+    p = argparse.ArgumentParser(description=sys.modules[kind.__module__].__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--players", type=int,
+                   help="3 if not given. With --join and --wave: the most in one group, 10 if not given")
     p.add_argument("--slots", type=int, default=23, help="slots per player, 4 to 23")
     p.add_argument("--relay", action="append", help="ws:// or wss:// address, can be repeated")
     p.add_argument("--tor", action="store_true", help="use Tor, with a circuit per component")
@@ -1207,9 +1230,11 @@ def main(kind=Player, script=__file__, options=lambda p: None, start=launch):
     p.add_argument("--silent", action="store_true", help="the player picked to send the key leaves, needs 4 or more")
     p.add_argument("--hidden", action="store_true", help="post the notes as private messages")
     p.add_argument("--join", metavar="NAME", help="be one player, and meet the others under this name")
-    p.add_argument("--wait", type=float, default=30, help="seconds without progress before a phase ends, and with --tor 30 more for anonymous messages")
+    p.add_argument("--wait", type=float, default=30,
+                   help="seconds without progress before a phase ends, and with --tor 30 more for anonymous messages")
     p.add_argument("--jitter", type=float, default=5, help="random delay before each anonymous message")
-    p.add_argument("--wave", type=int, default=0, metavar="SECONDS", help="start rounds at fixed times, with everyone who is there")
+    p.add_argument("--wave", type=int, default=0, metavar="SECONDS",
+                   help="start rounds at fixed times, with everyone who is there")
     p.add_argument("--work", type=int, default=0, metavar="BITS", help="proof of work on each note, only with --wave")
     p.add_argument("--cheat", help=argparse.SUPPRESS)
     p.add_argument("--arrive", type=float, default=0, help=argparse.SUPPRESS)
