@@ -34,7 +34,7 @@ res.append(ok("the pick ignores order", len({r.first(p) for p in (names, names[:
 def player(size, cheat=None):
     p = object.__new__(r.Player)
     p.key = r.Key(); p.me = p.key.pub.hex()
-    p.__dict__.update(jitter=0, late=0, awaited=list, posts=[], note=[], halted=set(), begin=time.time() - 3, again=3, size=size, least=min(3, size), slots=4, pool="t", hidden=False, wait=1, margin=1, cheat=cheat,
+    p.__dict__.update(packets=[], sigs={}, jitter=0, late=0, awaited=list, posts=[], note=[], halted=set(), begin=time.time() - 3, again=3, size=size, least=min(3, size), slots=4, pool="t", hidden=False, wait=1, margin=1, cheat=cheat,
         start=time.time(), inbox=queue.Queue(), seen=set(), bytes_in=0, notes={}, gone=set(), names=[], refused={}, sent=0, largest=0, over=False,
         wave=0, work=0, cutoff=0, turn=0, group=[], invites={}, checked={}, missed=0, ahead=0, states={}, mine={}, has={})
     p.publish = lambda *x, **k: None
@@ -98,12 +98,12 @@ def start_test(left, lie=False):
             if lie and n != p.me: h = {k2: ["bb", v[1]] for k2, v in h.items()}
             p.states[n].update({k2: v for k2, v in h.items() if k2 not in p.states[n]})
     p.publish = publish
-    p.together("components", "signatures")
-for left, want in ((1, True), (-0.1, False), (40, False)):
+    p.together("components", "signatures"); return p.begin
+for left, want in ((1, "is kept"), (-0.1, "is replaced by a later one"), (40, "stops the player")):
     t = time.time()
-    try: start_test(left); good = time.time() - t >= left
-    except SystemExit: good = False
-    res.append(ok(f"agreed start {left} s from now {'is kept' if want else 'stops the player'}", good == want))
+    try: begin = start_test(left); did = "sent too early" if time.time() < begin else "is kept" if begin == max(begin, t + left) and begin - t < left + 0.1 else "is replaced by a later one" if begin > t + 1 else "?"
+    except SystemExit: did = "stops the player"
+    res.append(ok(f"agreed start {left} s from now {want}", did == want))
 try: start_test(1, lie=True); good = False
 except SystemExit as why: good = "do not agree" in str(why)
 res.append(ok("a player told another start time stops the round", good))

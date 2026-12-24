@@ -113,11 +113,16 @@ ok("a note signed 5 seconds ahead counts and one of 6 seconds does not", p.count
 e = note(p, k, now + 6); p.counts(e); shift[0] += 30; ok("later it does, because the list of the picked player may have it", p.counts(e) == k.pub.hex())
 def agreed(ahead):
     """What happens when the latest start time in the reports is this many seconds away, with a margin of 1."""
-    p = player(); p.names, sleep, r.time.sleep = ["a", "b"], time.sleep, lambda s: None; p.keep = lambda *a: None; p.states = {"a": {"x": ("", time.time())}, "b": {"x": ("", time.time() + ahead)}}; p.same = lambda *a: True
-    try: p.together("x", "y"); return "goes on"
+    p = player(); p.names, sleep, r.time.sleep = ["a", "b"], time.sleep, lambda s: None; p.keep = lambda *a: None; p.states = {"a": {"x": ("", time.time())}, "b": {"x": ("", time.time() + ahead)}}; news = []
+    def same(step, *a):
+        if step.startswith("new "): news.append(step); [known.update({step: ("", time.time() + 1)}) for known in p.states.values()]
+        return True
+    p.same = same
+    try: p.together("x", "y"); return "goes on" + " with a new time" * len(news)
     except SystemExit as why: return str(why)
     finally: r.time.sleep = sleep
-ok("an agreed start that is too far away stops it", agreed(5.9) == "goes on" and "clocks" in agreed(6.1) and "not ready" in agreed(0.2) and agreed(0.3) == "goes on")
+ok("an agreed start that is too far away stops it", agreed(5.9) == "goes on" and "clocks" in agreed(6.1) and agreed(0.3) == "goes on")
+ok("one that is too close is replaced by a new one", agreed(0.2) == agreed(-3) == "goes on with a new time")
 def held_up(seconds):
     """The same, when something holds the player up while it waits for the start."""
     p = player(); p.names, p.states, p.same = ["a"], {"a": {"x": ("", time.time() + 1)}}, lambda *a: True; p.keep = lambda *a: shift.__setitem__(0, shift[0] + 1 + seconds)
@@ -434,22 +439,32 @@ def slowly(repeats):
 with ThreadPoolExecutor() as pool: patient, short = pool.map(slowly, (True, False))
 ok("a slow player gets more time while it repeats its last report, and a silent one does not", patient == "goes on" and "no report on x from player" in short)
 # nobody is brought to send alone
-def start(say=None, left=1.2, other_time=True, lie=False):
-    """Player p and another one before the start. The other one says something at the last moment."""
+def start(say=None, left=1.2, other_time=True, lie=False, late=0):
+    """Player p and another one before the start. The other one says something at the last moment, or is too late so many
+    times, or went on alone."""
     p, o, s = player(), r.Key(), r.Key(); p.names, p.round, p.margin, p.wait = sorted([p.me, o.pub.hex()]), b"k" * 32, 2, 3; t = time.time() + left
     p.states = {n: {"x": ("aa", t)} for n in p.names}; send = lambda k, m: p.inbox.put(r.make_event(k, r.KIND, [], r.encrypt(b"k" * 32, json.dumps(m)))); real = p.publish
     def publish(m, event=None):
         real(m); send(p.key, m)
         if m["t"] == "state" and other_time: send(o, {**m, "hashes": {k: ["bb" if lie else h, w] for k, (h, w) in m["hashes"].items()}})
-        if m["t"] == "state" and say: send(s if say == "stranger" else o, {"t": "stop", "what": "y" if say != "another step" else "z"})
+        if m["t"] == "state" and say == "late":
+            for step in ["start time for the y" + f", try {n}" * (n > 1) for n in range(1, late + 1)]:
+                if step in m["hashes"]: send(o, {"t": "stop", "what": step})
+        if m["t"] == "stop" and say == "alone": send(r.Key(), {"t": "signature", "digits": "5", "sig": "00"})
+        if m["t"] == "state" and say in ("stop", "stranger", "another step"): send(s if say == "stranger" else o, {"t": "stop", "what": "y" if say != "another step" else "z"})
     p.publish = publish
-    try: p.together("x", "y"); return "goes on", p.out
+    try: p.together("x", "y"); return "goes on" if time.time() >= p.begin else "sent too early", p.out
     except SystemExit as why: return str(why), p.out
-told = lambda out: any(m == {"t": "stop", "what": "y"} for m in out)
+told = lambda out, what="y": any(m == {"t": "stop", "what": what} for m in out)
+tries = lambda out: max((len(m["hashes"]) for m in out if m["t"] == "state"), default=0)      # 1, and 2 more for each new time
 why, out = start(); ok("two players that are ready go on", why == "goes on" and not told(out))
 why, out = start("stop"); ok("if one is not ready the other does not go on alone", "is not ready for the y" in why)
 ok("a stop from a stranger, or for another step, changes nothing", start("stranger")[0] == "goes on" and start("another step")[0] == "goes on")
-why, out = start(other_time=False); ok("a player that does not hear from the other in time stops and says so", "not ready before the agreed start" in why and told(out))
+why, out = start(other_time=False); ok("a player that does not hear from the other in time says so, and never goes on alone", "no report on new start time for the y, try 2" in why and told(out, "start time for the y"))
+why, out = start("late", late=1); ok("if the other one is late once, both take a new time and go on", why == "goes on" and tries(out) == 3)
+why, out = start("late", late=3); ok("also if it is late three times", why == "goes on" and tries(out) == 7)
+why, out = start("late", late=4); ok("after four times it stops", "not ready before the agreed start" in why)
+why, out = start("alone", left=0.4); ok("if one has sent alone, the others do not follow later", "before the others were ready" in why)
 why, out = start(lie=True); ok("also if the other one saw another start time", "do not agree on the start time" in why and told(out))
 why, out = start(left=8); ok("also if the start is too far away", "clocks" in why and told(out))
 # the time in anonymous events

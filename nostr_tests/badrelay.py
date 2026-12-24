@@ -9,14 +9,17 @@ lossy  every player misses a part of all messages of the round, also when they a
        0.3 for only the components, signatures and proofs
 dead   at the start the connection of one player dies without a word
 slow   the first connection of every player for the large messages brings only 2 KB per second
-control one player's connection for the short messages stops answering in the middle of the round"""
+control one player's connection for the short messages stops answering in the middle of the round
+still  one player stands still for 8 seconds right before the start, so all have to take a new time"""
 import pathlib, sys; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-import inspect, json, os, random, secrets, subprocess, threading, time
+import inspect, json, os, random, secrets, signal, subprocess, threading, time
 import nostr_round as r
 case, wave, work = sys.argv[1], 30, 14
 src = inspect.getsource(r.built_in_relay)
 a = "        return e[\"kind\"] in q[\"kinds\"]"; assert src.count(a) == 1
 src = src.replace(a, "        if hook(e, q, subs): return False\n" + a)
+a = " if kept.get(name) != e else []"; assert src.count(a) == 1
+if case == "flood": src = src.replace(a, "")        # this relay passes on every repeat
 order, start, victim, blind = [], [0], [None], set()
 a = "                msg = ws.recv()\n"; assert src.count(a) == 1; src = src.replace(a, a + "                stall(ws, subs, msg)\n")
 lost, dead, loss, reached = [0, 0], [None], float(os.environ.get("LOSS", "0.3")), {}
@@ -28,7 +31,7 @@ control, closed, stopped = [], set(), [None]
 def stall(ws, subs, msg=None):
     if case == "slow":      # the first five that listen to nothing but large messages
         for w in {w for w, name in list(subs)}:
-            if w not in large and len(large) < 5 and [n for x, n in list(subs) if x is w] == ["round"]: large.append(w)
+            if w not in large and len(large) < 5 and (w, "large") in subs: large.append(w)
     if case == "control" and msg:
         if msg[0] == "REQ" and msg[1] == "notes": control.append(ws)     # the connection for the short messages
         elif ws in control and msg[0] == "CLOSE" and msg[1] in ("mail", "notes"): closed.add(ws)
@@ -68,7 +71,10 @@ def play(n):
     time.sleep(1.5 * n)
     p = subprocess.Popen([sys.executable, "-u", os.environ.get("SCRIPT", "nostr_round.py"), "--join", name, "--wave", str(wave), "--work", str(work), "--slots", "5", "--jitter", "1", "--wait", "30" if case == "dead" else "8", "--relay", relay], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     timer = threading.Timer(start[0] + (75 if case in ("hide", "late", "flood") else 150) - time.time(), p.kill); timer.start()
-    for l in p.stdout: out[n].append((time.time() - start[0], l.rstrip()))
+    for l in p.stdout:
+        if case == "still" and n == 1 and "have their proofs ready" in l:
+            p.send_signal(signal.SIGSTOP); print("still: player 2 stands still for 8 seconds", flush=True); time.sleep(8); p.send_signal(signal.SIGCONT)
+        out[n].append((time.time() - start[0], l.rstrip()))
     timer.cancel()
 def flood():
     ws = r.Socket.connect(relay, 0); time.sleep(8); pool, turn = "zk-fusion-demo-" + name, start[0] // wave; sent = 0
@@ -91,5 +97,5 @@ for n, o in enumerate(out):
     x = next((json.loads(l[7:]) for _, l in o if l.startswith("RESULT ")), None)
     print(f"{case} | player {n + 1}{' (the one whose note was held back)' if x and x['me'] == victim[0] or not x and case == 'late' else ''}: " + (f"wave {x['wave'] * wave - start[0]:+d} s, {x['outcome']} with {len(x['players'])}, {x['seconds']} s" if x else f"no round, last line: {o[-1][1][9:] if o else ''}"))
 if case == "lossy": print(f"{lost[0]} of {lost[1]} deliveries were lost, {sum(not n for n in reached.values())} of {len(reached)} components and signatures reached nobody")
-if case in ("lossy", "dead", "slow", "control"):
+if case in ("lossy", "dead", "slow", "control", "still"):
     longest = max(out, key=len); print("\n".join(f"  {t:+6.1f} {l}" for t, l in longest if not l.startswith("RESULT")))

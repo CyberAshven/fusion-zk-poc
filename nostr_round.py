@@ -46,22 +46,22 @@ signed by the key of that player. There is no coordinator: nobody continues unti
 every player reports the same hash. Those reports also carry a time, and everyone
 starts sending at the latest one, so the clocks of the players have to be right within
 a few seconds. A note or a round key that was signed more than 5 seconds in the future
-is ignored. Whoever is not ready in time says so and all stop, because a player that
-sends alone would show which components belong together. If every relay of a round
-works against one player this can still happen, so use at least two that have nothing
-to do with each other.
+is ignored. Whoever is not ready in time says so. Then nobody sends, because a player
+that sends alone would show which components belong together, and all agree on a new
+time. If every relay of a round works against one player this can still happen, so use
+at least two that have nothing to do with each other.
 
 Lost messages: over Tor a connection can break in the middle of a round, or become very
 slow. So every player listens on a few of them, one for the short messages and the others
-for the large ones. The short messages also go out on the other connections, so that one
-that stalls does not hold them up. One that broke, or brings less than 50 KB per second
-while messages are waiting, is replaced by a new one, and many relays then send what was
-missed, because they keep these messages for a few minutes. If the reports still differ, everybody says which components,
-signatures or proofs it has, and two players that have a missing one send it again.
-Each of them can be checked by itself, so it does not matter who sends it. Nobody
-lists its own component or signature before a relay has returned it, so the list does
-not show who made it. What reached nobody in time stays lost, and then its sender is
-named, although it did nothing wrong.
+for the large ones. The short ones also go over the first of the others, so they still
+arrive when one connection stands still. One that broke, or brings less than 50 KB per
+second while messages are waiting, is replaced by a new one, and many relays then send
+what was missed, because they keep these messages for a few minutes. If the reports
+still differ, everybody says which components, signatures or proofs it has, and two
+players that have a missing one send it again. Each of them can be checked by itself, so
+it does not matter who sends it. Nobody lists its own component or signature before a
+relay has returned it, so the list does not show who made it. What reached nobody in
+time stays lost, and then its sender is named, although it did nothing wrong.
 
 Some relays only show private messages after a login, which this does not do, so
 --hidden needs at least one relay that does not ask for it.
@@ -399,8 +399,9 @@ def built_in_relay():
                         ws.out.put(["OK", e["id"], False, f"invalid: event too large: {size}"]); continue
                     ws.out.put(["OK", e["id"], True, ""])
                     with lock:
-                        kept[e["pubkey"] if 10000 <= e["kind"] < 20000 else e["id"]] = e
-                        now = [who for who, q in subs.items() if wanted(e, q)]
+                        name = e["pubkey"] if 10000 <= e["kind"] < 20000 else e["id"]
+                        now = [who for who, q in subs.items() if wanted(e, q)] if kept.get(name) != e else []   # strfry does not repeat either
+                        kept[name] = e
                     for other, sid in now:
                         other.out.put(["EVENT", sid, e])
         except (OSError, ValueError):
@@ -422,6 +423,9 @@ def unpack(text):
     raw = unb64(text)
     k = [int.from_bytes(raw[i:i+32], "little") for i in range(0, len(raw), 32)]
     return tuple(tuple(k[i:i+4]) for i in range(0, len(k), 4))
+
+class Late(Exception):
+    """Somebody is not ready before the agreed start."""
 
 class Player:
     rooms = ()          # the addresses for components, signatures and proofs, each with a connection of its own
@@ -466,11 +470,9 @@ class Player:
                 ws = Socket.connect(url, self.tor, min(15 + 5*tries, 30))
                 ws.sock.settimeout(QUIET)       # beat() asks for a sign of life every 5 seconds
                 old, self.named[line] = self.named.get(line), ws
-                asks = list(self.subs.items()) if not lane else [("round", {"kinds": [KIND], "#p": [self.rooms[lane - 1]]}),
-                                                                 ("short", self.subs["round"])]
-                for name, what in asks:
-                    if old and name in ("round", "short"):     # what may be missing. An anonymous message can say 20 seconds less
-                        what = {**what, "since": int(old.fine - 60 if lane or name == "short" else time.time() - 20)}
+                for name, what in self.asks(lane):
+                    if old and name in ("round", "large"):      # what may be missing. An anonymous message can say 20 seconds less
+                        what = {**what, "since": int(old.fine - 60 if name == "large" else time.time() - 20)}
                     ws.out.put(["REQ", name, what])
                 for message in self.note if not lane else []:
                     ws.out.put(message)
@@ -484,6 +486,12 @@ class Player:
                 self.refuse(url, f"no connection, {why}")
                 tries += 1; time.sleep(min(tries, 10))
 
+    def asks(self, lane):
+        """What a connection listens to. The first one for the large messages brings the short ones too."""
+        if not lane:
+            return list(self.subs.items())
+        return [("large", {"kinds": [KIND], "#p": [self.rooms[lane - 1]]})] + [("round", self.subs["round"])]*(lane == 1)
+
     def retire(self, old):
         """The old connection may still bring what is on its way, and ends when nothing comes any more. What the relay
         has not confirmed goes out again."""
@@ -492,8 +500,8 @@ class Player:
             while True:
                 old.out.get_nowait()
         except queue.Empty:
-            old.out.put(["CLOSE", "round"])
-            old.out.put(["CLOSE", "short"])
+            for name in ("round", "large"):
+                old.out.put(["CLOSE", name])
         for body in list(old.unsure.values()):
             self.publish(body)
 
@@ -520,19 +528,12 @@ class Player:
         self.refused[why] = self.refused.get(why, 0) + 1
 
     def tell(self, message, lane=0, body=None):
-        """For all relays. With a body it goes out again if the connection fails before the relay confirms it.
-        The short messages of a round go out on every connection, so that one that stalls does not hold them up."""
-        for url in [key for key in list(self.named) if type(key) is str]:
-            if lane:
-                targets = [self.named.get((url, lane), self.named[url])]
-            elif message[0] == "EVENT":
-                targets = [self.named[url]] + [ws for key, ws in list(self.named.items()) if type(key) is tuple and key[0] == url]
-            else:
-                targets = [self.named[url]]
-            for ws in targets:
-                if body:
-                    ws.unsure[message[1]["id"]] = body
-                ws.out.put(message)
+        """For all relays. With a body it goes out again if the connection fails before the relay confirms it."""
+        for url, ws in [(url, ws) for url, ws in list(self.named.items()) if type(url) is str]:
+            ws = self.named.get((url, lane), ws)
+            if body:
+                ws.unsure[message[1]["id"]] = body
+            ws.out.put(message)
 
     def news(self, seconds):
         """The next event that is not a repeat. With two relays every event comes twice, and both count as received."""
@@ -574,6 +575,8 @@ class Player:
         event = event or self.sealed(self.key, body, lane=lane)
         self.count(event)
         self.tell(["EVENT", event], lane, body if lane else None)
+        if body and not lane:
+            self.tell(["EVENT", event], 1)      # a short one goes two ways, because a connection can stand still for a while
 
     def count(self, event):
         self.largest = max(self.largest, len(json.dumps(event, separators=(",", ":"))))
@@ -826,10 +829,10 @@ class Player:
             self.tell(["REQ", "round", self.subs["round"]])
             self.rooms = [sha(b"room %d" % n + self.round).hex() for n in range(1, max(2, len(self.names) // 2))]
             for url in self.relays:
-                for lane, room in enumerate(self.rooms, 1):
+                for lane in range(1, len(self.rooms) + 1):
                     if ws := self.named.get((url, lane)):       # from a try before this one
-                        ws.out.put(["REQ", "round", {"kinds": [KIND], "#p": [room]}])
-                        ws.out.put(["REQ", "short", self.subs["round"]])
+                        for name, what in self.asks(lane):
+                            ws.out.put(["REQ", name, what])
                     else:
                         threading.Thread(target=self.listen, args=(url, lane), daemon=True).start()
             self.say(f"found {len(self.names)} players, this is {self.label(self.me)}, the hash picks "
@@ -854,34 +857,51 @@ class Player:
 
     def together(self, step, what):
         """Everyone starts sending at the same moment: the latest time in the reports on the last step.
-        That time is reported too, so nobody can give one player another time."""
-        times = [self.states[n][step][1] for n in self.names]
-        self.begin = max(times)
+        That time is reported too, so nobody can give one player another time. If somebody gets the reports too
+        late for it, because its connections stood still, then nobody sends, and all report again with a new time."""
         def others():
             for name, which in self.halted:
                 if which == what:
                     raise SystemExit(f"stopped: {self.label(name)} is not ready for the {what}")
+            if start in (which for _, which in self.halted):
+                raise Late
         def ready():
             others()
             if time.time() > self.begin - self.margin / 4:
-                self.halt(what, "not ready before the agreed start")
-        if not self.same(f"start time for the {what}", sha(json.dumps(times).encode()), ready):
-            self.halt(what, f"players do not agree on the start time for the {what}")
-        ready()
-        if self.begin - time.time() > self.margin + AHEAD:
-            self.halt(what, "the clocks of the players differ too much")
-        self.say(f"all {len(self.names)} players report the same start time for the {what}")
-        self.keep(lambda: time.time() > self.begin - 0.5, LONGEST, others)
-        time.sleep(max(0, self.begin - time.time()))
-        if time.time() > self.begin + 1:
-            raise SystemExit("stopped: not ready at the agreed start")
+                self.halt(start, Late())
+        def alone():
+            others()
+            if self.packets if what == "components" else self.sigs:     # from one that did not hear of the new time
+                raise SystemExit(f"stopped: somebody sent {what} before the others were ready")
+        for n in range(1, 5):
+            start = f"start time for the {what}" + f", try {n}" * (n > 1)
+            try:
+                if n > 1:
+                    step = "new " + start
+                    self.same(step, b"", alone)
+                times = [self.states[x][step][1] for x in self.names]
+                self.begin = max(times)
+                if not self.same(start, sha(json.dumps(times).encode()), ready):
+                    self.halt(what, SystemExit(f"stopped: players do not agree on the start time for the {what}"))
+                ready()
+                if self.begin - time.time() > self.margin + AHEAD:
+                    self.halt(what, SystemExit("stopped: the clocks of the players differ too much"))
+                self.say(f"all {len(self.names)} players report the same {start}")
+                self.keep(lambda: time.time() > self.begin - 0.5, LONGEST, others)
+                time.sleep(max(0, self.begin - time.time()))
+                if time.time() > self.begin + 1:
+                    raise SystemExit("stopped: not ready at the agreed start")
+                return
+            except Late:
+                self.say(f"somebody is not ready for the {what} in time, so nobody sends, and all take a new time")
+        raise SystemExit("stopped: not ready before the agreed start")
 
     def halt(self, what, why):
-        """Stop and tell the others, while they still have time to stop too. Otherwise a player could be brought
+        """Tell the others, while they still have time not to send either. Otherwise a player could be brought
         to send alone, and then everyone would know that all these components are from one player."""
         for _ in range(3):
             self.publish({"t": "stop", "what": what}); time.sleep(0.5)
-        raise SystemExit("stopped: " + why)
+        raise why
 
     # The round
     def pump(self, done, seconds, each=lambda: None):
