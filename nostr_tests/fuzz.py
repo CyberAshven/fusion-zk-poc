@@ -39,13 +39,14 @@ def signed(key, e):
     try: i = r.sha(r.event_text(e)); return {**e, "id": i.hex(), "sig": key.sign(i).hex()}
     except Exception: return e
 def nested(key, to, rumor, kind):
-    """A private message with anything inside it."""
+    """A private message with anything inside it. What is too long is cut off where NIP-44 ends."""
     seal = signed(key, {"pubkey": key.pub.hex(), "created_at": 1, "kind": 13, "tags": [],
-                        "content": r.encrypt(key.shared(to), rumor)})
+                        "content": r.encrypt(key.shared(to), rumor.encode()[:65535])})
     if rnd.random() < .2: seal = damage(seal)
     once = r.Key()
     return signed(once, {"pubkey": once.pub.hex(), "created_at": int(time.time()), "kind": kind,
-                         "tags": [["p", to.hex()]], "content": r.encrypt(once.shared(to), json.dumps(seal))})
+                         "tags": [["p", to.hex()]],
+                         "content": r.encrypt(once.shared(to), json.dumps(seal).encode()[:65535])})
 def text(x): return rnd.choice(["[" * 20000, "{", "1e999", "NaN", "-" * 9, "5"]) if rnd.random() < .1 else json.dumps(x)
 def tail(proof):
     """What stands behind the text of a message: the proof, one that is too short, long or changed, or nothing."""
