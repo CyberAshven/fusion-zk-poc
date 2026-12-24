@@ -7,7 +7,8 @@ late   it holds back the note of one player until after the start
 flood  someone posts 300 junk notes and repeats every good one 50 times
 lossy  every player misses a part of all messages of the round, also when they are sent again. LOSS=0.1, or
        0.3 for only the components, signatures and proofs
-dead   at the start the connection of one player dies without a word"""
+dead   at the start the connection of one player dies without a word
+slow   the first connection of every player for the large messages brings only 2 KB per second"""
 import pathlib, sys; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import inspect, json, os, random, secrets, subprocess, threading, time
 import nostr_round as r
@@ -23,6 +24,9 @@ def owner(q, subs):
     ws = next((w for (w, s), x in list(subs.items()) if x is q), None)
     return ws, next((x["#p"][0] for (w, s), x in list(subs.items()) if w is ws and s == "mail"), None)
 def stall(ws, subs):
+    if case == "slow":      # the first five that listen to nothing but large messages
+        for w in {w for w, name in list(subs)}:
+            if w not in large and len(large) < 5 and [n for x, n in list(subs) if x is w] == ["round"]: large.append(w)
     if case != "dead" or time.time() < start[0] - 1: return
     if dead[0] is None: dead[0] = ws
     if dead[0] is ws: time.sleep(10**6)
@@ -43,6 +47,11 @@ def hook(e, q, subs):
             who = next((x["#p"][0] for (w, s), x in list(subs.items()) if w is ws and s == "mail"), None)
             return who in order[:2]
     return False
+real_send, large = r.Socket.send, []
+def slow_send(self, what):
+    if case == "slow" and what[0] == "EVENT" and self in large: time.sleep(len(json.dumps(what)) / 2000)
+    real_send(self, what)
+r.Socket.send = slow_send
 env = dict(vars(r), hook=hook, stall=stall); exec(src, env); relay = env["built_in_relay"]()
 while time.time() % wave > 6: time.sleep(0.1)
 start[0] = (int(time.time()) // wave + 1) * wave; name = secrets.token_hex(6); out = [[] for _ in range(5)]
@@ -73,5 +82,5 @@ for n, o in enumerate(out):
     x = next((json.loads(l[7:]) for _, l in o if l.startswith("RESULT ")), None)
     print(f"{case} | player {n + 1}{' (the one whose note was held back)' if x and x['me'] == victim[0] or not x and case == 'late' else ''}: " + (f"wave {x['wave'] * wave - start[0]:+d} s, {x['outcome']} with {len(x['players'])}, {x['seconds']} s" if x else f"no round, last line: {o[-1][1][9:] if o else ''}"))
 if case == "lossy": print(f"{lost[0]} of {lost[1]} deliveries were lost, {sum(not n for n in reached.values())} of {len(reached)} components and signatures reached nobody")
-if case in ("lossy", "dead"):
+if case in ("lossy", "dead", "slow"):
     longest = max(out, key=len); print("\n".join(f"  {t:+6.1f} {l}" for t, l in longest if not l.startswith("RESULT")))

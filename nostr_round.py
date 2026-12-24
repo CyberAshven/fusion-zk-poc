@@ -51,9 +51,11 @@ sends alone would show which components belong together. If every relay of a rou
 works against one player this can still happen, so use at least two that have nothing
 to do with each other.
 
-Lost messages: over Tor a connection can break in the middle of a round. It is opened
-again, and some relays then send what was missed, because they keep these messages
-for a few minutes. If the reports still differ, everybody says which components,
+Lost messages: over Tor a connection can break in the middle of a round, or become very
+slow. So every player listens on a few of them, one for the short messages and the others
+for the large ones. One that broke, or brings less than 50 KB per second while messages
+are waiting, is replaced by a new one, and many relays then send what was missed, because
+they keep these messages for a few minutes. If the reports still differ, everybody says which components,
 signatures or proofs it has, and two players that have a missing one send it again.
 Each of them can be checked by itself, so it does not matter who sends it. Nobody
 lists its own component or signature before a relay has returned it, so the list does
@@ -79,6 +81,7 @@ FRESH = 60              # seconds a note counts
 AHEAD = 5               # seconds that the clock of another player may be ahead of this one
 LONGEST = 300           # seconds that one step of a round can take, whatever arrives
 QUIET = 20              # seconds without a sign of life until a connection counts as lost
+SLOW = 50_000           # bytes per second. A connection that has messages waiting and brings less is replaced
 MEMORY_BITS = 4         # zero bits asked of Argon2id, so 16 tries on average
 NOTE_LIMIT = 2500       # bytes, so that the notes of 10 players always fit into one private message
 EVENT_LIMIT = 65536     # strfry default, used by the built in relay
@@ -270,6 +273,10 @@ class Socket:
     def __init__(self, sock, client):
         self.sock, self.client, self.file = sock, client, sock.makefile("rb")
         self.out = queue.Queue()        # what drain() still has to send
+        self.unsure = {}                # what the relay has not confirmed yet
+        self.asked, self.fine = None, time.time()       # when the open ping was sent, and the last one with an answer
+        self.moved = self.before = 0    # bytes in both directions, now and at that ping
+        self.patience, self.replaced = 10, False
 
     @classmethod
     def connect(cls, url, tor, seconds=30):
@@ -306,6 +313,7 @@ class Socket:
             pad = (mask * (n//4 + 1))[:n]
             data = mask + (int.from_bytes(data, "big") ^ int.from_bytes(pad, "big")).to_bytes(n, "big")
         self.sock.sendall(head + data)
+        self.moved += n
 
     def send(self, obj):
         self.frame(1, json.dumps(obj, separators=(",", ":")).encode())
@@ -321,12 +329,15 @@ class Socket:
                 n = int.from_bytes(self.file.read(2 if n == 126 else 8), "big")
             mask = self.file.read(4) if head[1] & 128 else None
             data = self.file.read(n)
+            self.moved += n
             if mask:
                 pad = (mask * (n//4 + 1))[:n]
                 data = (int.from_bytes(data, "big") ^ int.from_bytes(pad, "big")).to_bytes(n, "big")
             if head[0] & 15 == 9:
                 self.out.put(data)
-            elif head[0] & 15 != 10:
+            elif head[0] & 15 == 10:
+                self.asked, self.fine = None, self.asked or self.fine       # everything sent before it is here too
+            else:
                 whole += data
                 if head[0] & 128:
                     return json.loads(whole)
@@ -373,6 +384,8 @@ def built_in_relay():
                 msg = ws.recv()
                 if msg[0] == "REQ":
                     with lock:
+                        for k in [k for k, e in kept.items() if 20000 <= e["kind"] < 30000 and e["created_at"] < time.time() - 300]:
+                            del kept[k]     # strfry keeps these for 5 minutes too
                         subs[ws, msg[1]] = msg[2]; old = [e for e in kept.values() if wanted(e, msg[2])]
                     for e in old:
                         ws.out.put(["EVENT", msg[1], e])
@@ -385,8 +398,7 @@ def built_in_relay():
                         ws.out.put(["OK", e["id"], False, f"invalid: event too large: {size}"]); continue
                     ws.out.put(["OK", e["id"], True, ""])
                     with lock:
-                        if not 20000 <= e["kind"] < 30000:
-                            kept[e["pubkey"] if 10000 <= e["kind"] < 20000 else e["id"]] = e
+                        kept[e["pubkey"] if 10000 <= e["kind"] < 20000 else e["id"]] = e
                         now = [who for who, q in subs.items() if wanted(e, q)]
                     for other, sid in now:
                         other.out.put(["EVENT", sid, e])
@@ -411,6 +423,7 @@ def unpack(text):
     return tuple(tuple(k[i:i+4]) for i in range(0, len(k), 4))
 
 class Player:
+    rooms = ()          # the addresses for components, signatures and proofs, each with a connection of its own
     def __init__(self, a):
         self.key, self.size, self.least, self.slots = Key(), a.players, min(3, a.players), a.slots
         self.me, self.pool, self.hidden = self.key.pub.hex(), "zk-fusion-demo-" + a.join, a.hidden
@@ -443,46 +456,71 @@ class Player:
     def say(self, text):
         print(f"{time.time() - self.start:6.1f}s  {text}", flush=True)
 
-    def listen(self, url):
-        """Dial a relay. While another one is connected this goes on for as long as it takes."""
-        tries = 0
+    def listen(self, url, lane=0):
+        """Dial a relay. While another one is connected this goes on for as long as it takes. Lane 0 is for the short
+        messages. The large ones have others, so that they do not hold up the reports, and come faster."""
+        tries, line = 0, (url, lane) if lane else url
         while not self.over and (tries < 4 or self.named):
             try:
                 ws = Socket.connect(url, self.tor)
                 ws.sock.settimeout(QUIET)       # beat() asks for a sign of life every 5 seconds
-                self.named[url] = ws
-                for message in [["REQ", *sub] for sub in list(self.subs.items())] + self.note:
+                old, self.named[line] = self.named.get(line), ws
+                for name, what in list(self.subs.items()) if not lane else [("round", {"kinds": [KIND], "#p": [self.rooms[lane - 1]]})]:
+                    if old and name == "round":     # what may be missing. An anonymous message can say 20 seconds less
+                        what = {**what, "since": int(old.fine - 60 if lane else time.time() - 20)}
+                    ws.out.put(["REQ", name, what])
+                for message in self.note if not lane else []:
                     ws.out.put(message)
-                threading.Thread(target=self.reader, args=(url, ws), daemon=True).start()
+                threading.Thread(target=self.reader, args=(url, ws, lane), daemon=True).start()
                 threading.Thread(target=ws.drain, daemon=True).start()
+                if old:
+                    self.retire(old)
+                    ws.patience = min(60, 2 * old.patience)
                 return
             except OSError as why:
                 self.refuse(url, f"no connection, {why}")
                 tries += 1; time.sleep(min(tries, 10))
 
-    def reader(self, url, ws):
+    def retire(self, old):
+        """The old connection may still bring what is on its way, and ends when nothing comes any more. What the relay
+        has not confirmed goes out again."""
+        old.replaced = True
+        try:
+            while True:
+                old.out.get_nowait()
+        except queue.Empty:
+            old.out.put(["CLOSE", "round"])
+        for body in list(old.unsure.values()):
+            self.publish(body)
+
+    def reader(self, url, ws, lane=0):
         begin = time.time()
         try:
             while True:
                 msg = ws.recv()
                 if msg[0] == "EVENT":
                     self.inbox.put(msg[2])
+                elif msg[0] == "OK" and msg[2] is True:
+                    ws.unsure.pop(msg[1], None)
                 elif msg[0] in ("OK", "CLOSED") and not msg[2] is True:
                     self.refuse(url, msg[-1])
         except (OSError, *UNREADABLE):
             ws.close(); ws.out.put(None)        # that ends drain() too
-            if not self.over:
+            if not self.over and not ws.replaced:
                 self.refuse(url, "connection lost, dialing again")
                 time.sleep(max(1, begin + 10 - time.time()))    # a relay may close every connection at once
-                self.listen(url)
+                self.listen(url, lane)
 
     def refuse(self, url, reason):
         why = f"{urlparse(url).hostname}: {reason[:70]}"
         self.refused[why] = self.refused.get(why, 0) + 1
 
-    def tell(self, message=None):
-        """For all relays. Without a message it is a ping."""
-        for ws in list(self.named.values()):
+    def tell(self, message, lane=0, body=None):
+        """For all relays. With a body it goes out again if the connection fails before the relay confirms it."""
+        for url, ws in [(url, ws) for url, ws in list(self.named.items()) if type(url) is str]:
+            ws = self.named.get((url, lane), ws)
+            if body:
+                ws.unsure[message[1]["id"]] = body
             ws.out.put(message)
 
     def news(self, seconds):
@@ -495,12 +533,25 @@ class Player:
         return event
 
     def beat(self):
-        """Connections can die without a word, mostly over Tor. This makes reader() notice."""
+        """Connections can die without a word or become very slow, mostly over Tor. A ping makes reader() notice the first.
+        When the answer has to wait behind other messages and those come slowly, a new circuit is often faster."""
         while not self.over:
-            time.sleep(5); self.tell()
+            time.sleep(5)
+            for line, ws in list(self.named.items()):
+                if ws.asked is None:
+                    ws.before, ws.asked = ws.moved, time.time(); ws.out.put(None)
+                elif not ws.replaced and (took := time.time() - ws.asked) > ws.patience and ws.moved - ws.before < SLOW * took:
+                    ws.replaced = True; url, lane = (line, 0) if type(line) is str else line
+                    self.refuse(url, "slow connection, dialing a new one")
+                    threading.Thread(target=self.listen, args=(url, lane), daemon=True).start()
 
-    def sealed(self, key, body, past=0):
-        return make_event(key, KIND, [["p", self.room]], encrypt(self.round, json.dumps(body, separators=(",", ":"))), past)
+    def lane(self, body):
+        """The short messages of the players go one way, and everything else is spread over the other ones."""
+        return 0 if body["t"] in ("registration", "state", "stop") or not self.rooms else random.randint(1, len(self.rooms))
+
+    def sealed(self, key, body, past=0, lane=None):
+        lane = self.lane(body) if lane is None else lane
+        return make_event(key, KIND, [["p", self.rooms[lane - 1] if lane else self.room]], encrypt(self.round, json.dumps(body, separators=(",", ":"))), past)
 
     def nameless(self, body):
         """An anonymous event. Its time is one of a few that all players use, or it would show whose clock is a
@@ -508,9 +559,10 @@ class Player:
         return self.sealed(Key(), body, int(time.time() - self.begin) % 20)
 
     def publish(self, body, event=None):
-        event = event or self.sealed(self.key, body)
+        lane = self.lane(body) if body else 0
+        event = event or self.sealed(self.key, body, lane=lane)
         self.count(event)
-        self.tell(["EVENT", event])
+        self.tell(["EVENT", event], lane, body if lane else None)
 
     def count(self, event):
         self.largest = max(self.largest, len(json.dumps(event, separators=(",", ":"))))
@@ -761,6 +813,13 @@ class Player:
             lead = first(self.names)
             self.subs["round"] = {"kinds": [KIND], "#p": [self.room]}
             self.tell(["REQ", "round", self.subs["round"]])
+            self.rooms = [sha(b"room %d" % n + self.round).hex() for n in range(1, max(2, len(self.names) // 2))]
+            for url in self.relays:
+                for lane, room in enumerate(self.rooms, 1):
+                    if ws := self.named.get((url, lane)):       # from a try before this one
+                        ws.out.put(["REQ", "round", {"kinds": [KIND], "#p": [room]}])
+                    else:
+                        threading.Thread(target=self.listen, args=(url, lane), daemon=True).start()
             self.say(f"found {len(self.names)} players, this is {self.label(self.me)}, the hash picks "
                      f"{self.label(lead)} to send the round key")
             secret = self.coins()
@@ -969,6 +1028,7 @@ class Player:
             item, proof = pool.submit(s)
             packets.append({"t": "component", "kind": item.kind, "digits": item.digits, "value": item.value,
                             "P": item.P.hex(), "spend": item.spend.hex(), "proof": pack(proof), **self.detail(item)})
+        self.pump(lambda: all(any((url, lane) in self.named for url in self.relays) for lane in range(1, len(self.rooms) + 1)), 15)
         self.agree("proofs ready", pool.root)
         self.together("proofs ready", "components")
         self.publish_anonymously(packets)
