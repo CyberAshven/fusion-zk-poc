@@ -482,7 +482,7 @@ def cleared(times):
     for p in ps:
         p.__dict__.update(names=sorted(regs), regs=regs, rid=rid, round=b"k" * 32, wait=1.5)
         def publish(m, event=None, p=p):
-            e = r.make_event(p.key, r.KIND, [], r.encrypt(b"k" * 32, json.dumps({**m, "n": secrets.token_hex(4)} if m["t"] != "proof" else m)))
+            e = r.make_event(p.key, r.KIND, [], r.encrypt(b"k" * 32, r.dump({**m, "n": secrets.token_hex(4)} if m["t"] != "proof" else m)))
             if m["t"] == "proof" and m["name"] == ps[0].me:
                 count[m["row"]] = count.get(m["row"], 0) + 1
                 if count[m["row"]] <= times: return

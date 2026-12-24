@@ -195,10 +195,12 @@ class Player(r.Player):
 
     def look_up(self, items):
         """Asks the node for every coin, and agrees with the others on the ones that are right."""
-        spot = lambda i: (self.known[i.digits]["txid"], self.known[i.digits]["n"])
+        spot = lambda i: (bytes.fromhex(self.known[i.digits]["txid"]), self.known[i.digits]["n"])
         inputs = [i for i in items if i.kind == "input"]; spots = [spot(i) for i in inputs]
         def right(i):
-            c = self.known[i.digits]; there = self.node("gettxout", bytes.fromhex(c["txid"])[::-1].hex(), c["n"])
+            c = self.known[i.digits]
+            try: there = self.node("gettxout", bytes.fromhex(c["txid"])[::-1].hex(), c["n"])
+            except RuntimeError: return False       # nothing that the node takes for a coin
             return bool(there) and spots.count(spot(i)) == 1 and "tokenData" not in there and \
                 (there["value"] * 10**8, there["scriptPubKey"]["hex"]) == (c["amount"], lock(bytes.fromhex(c["key"])).hex())
         good = tuple(i for i in items if i.kind != "input" or right(i))

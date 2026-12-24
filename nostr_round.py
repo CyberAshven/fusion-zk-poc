@@ -39,17 +39,21 @@ makes a flood of notes expensive. It does not stop someone who wants to be a few
 players at once.
 
 The round: every message is one Nostr event, encrypted once (NIP-44) to the round
-key. Components and signatures are signed by a new key each time and sent at a random
-moment on a connection of their own, with --tor also on their own circuit.
-Registrations, proofs of completeness and the hash of what a player has accepted are
-signed by the key of that player. There is no coordinator: nobody continues until
-every player reports the same hash. Those reports also carry a time, and everyone
-starts sending at the latest one, so the clocks of the players have to be right within
-a few seconds. A note or a round key that was signed more than 5 seconds in the future
-is ignored. Whoever is not ready in time says so. Then nobody sends, because a player
-that sends alone would show which components belong together, and all agree on a new
-time. If every relay of a round works against one player this can still happen, so use
-at least two that have nothing to do with each other.
+key. A proof goes in as bytes and not as text, which saves about a fifth of the traffic.
+What stands before it is filled up to the same length, so that the size of a message
+does not show whether it is an input, an output or a blank. Components and signatures
+are signed by a new key each time and sent at a random moment on a connection of their
+own, with --tor also on their own circuit. Registrations, proofs of completeness and the
+hash of what a player has accepted are signed by the key of that player.
+
+There is no coordinator: nobody continues until every player reports the same hash.
+Those reports also carry a time, and everyone starts sending at the latest one, so the
+clocks of the players have to be right within a few seconds. A note or a round key that
+was signed more than 5 seconds in the future is ignored. Whoever is not ready in time
+says so. Then nobody sends, because a player that sends alone would show which
+components belong together, and all agree on a new time. If every relay of a round works
+against one player this can still happen, so use at least two that have nothing to do
+with each other.
 
 Lost messages: over Tor a connection can break in the middle of a round, or become very
 slow. So every player listens on a few of them, one for the short messages and the others
@@ -86,6 +90,7 @@ SLOW = 50_000           # bytes per second. A connection that has messages waiti
 MEMORY_BITS = 4         # zero bits asked of Argon2id, so 16 tries on average
 NOTE_LIMIT = 2500       # bytes, so that the notes of 10 players always fit into one private message
 EVENT_LIMIT = 65536     # strfry default, used by the built in relay
+HEAD = 800              # bytes in front of a proof. The longest is an input with a real coin, about 700
 UNREADABLE = (ValueError, KeyError, TypeError, IndexError, AttributeError, StopIteration, OverflowError,
               RecursionError, struct.error)     # what a malformed message can raise
 sha = lambda b: hashlib.sha256(b).digest()
@@ -180,8 +185,8 @@ def chacha(key, nonce, data):
     poc.lib.crypto_stream_chacha20_ietf_xor(out, data, ct.c_ulonglong(len(data)), nonce, key)
     return out.raw
 
-def encrypt(key, text):
-    data = text.encode()
+def encrypt(key, data):
+    data = data if type(data) is bytes else data.encode()
     if not 0 < len(data) < 65536:
         raise ValueError("NIP-44 carries at most 65535 bytes")
     power = 1 << (len(data) - 1).bit_length()
@@ -199,7 +204,7 @@ def decrypt(key, payload):
     if raw[0] != 2 or not hmac.compare_digest(mac, hmac.digest(mk, nonce + body, "sha256")):
         raise ValueError("not for this round")
     data = chacha(ck, cn, body)
-    return data[2:2 + struct.unpack(">H", data[:2])[0]].decode()
+    return data[2:2 + struct.unpack(">H", data[:2])[0]]
 
 def event_text(e):
     return json.dumps([0, e["pubkey"], e["created_at"], e["kind"], e["tags"], e["content"]],
@@ -417,12 +422,28 @@ def built_in_relay():
 
 # --- one player -------------------------------------------------------------
 def pack(proof):
-    return b64(b"".join(poc.enc(k) for branch in proof for k in branch))
+    return b"".join(poc.enc(k) for branch in proof for k in branch)
 
-def unpack(text):
-    raw = unb64(text)
+def unpack(raw):
+    if len(raw) % 128:
+        raise ValueError("not a proof")
     k = [int.from_bytes(raw[i:i+32], "little") for i in range(0, len(raw), 32)]
     return tuple(tuple(k[i:i+4]) for i in range(0, len(k), 4))
+
+def dump(m):
+    """A message as bytes. A proof stands behind the rest as it is, because as text it would be a third longer. So a
+    NIP-44 library has to hand out bytes here, and not text. The rest is filled up to HEAD, or the size of the event
+    would show which components are inputs."""
+    text = json.dumps({k: v for k, v in m.items() if k != "proof"}, separators=(",", ":")).encode()
+    if "proof" not in m:
+        return text
+    if len(text) > HEAD:
+        raise ValueError("too long")
+    return text.ljust(HEAD) + b"\0" + m["proof"]
+
+def load(data):
+    text, zero, proof = data.partition(b"\0")       # there is no zero byte in JSON
+    return {**json.loads(text), "proof": proof} if zero else json.loads(text)
 
 class Late(Exception):
     """Somebody is not ready before the agreed start."""
@@ -563,7 +584,7 @@ class Player:
 
     def sealed(self, key, body, past=0, lane=None):
         lane = self.lane(body) if lane is None else lane
-        return make_event(key, KIND, [["p", self.rooms[lane - 1] if lane else self.room]], encrypt(self.round, json.dumps(body, separators=(",", ":"))), past)
+        return make_event(key, KIND, [["p", self.rooms[lane - 1] if lane else self.room]], encrypt(self.round, dump(body)), past)
 
     def nameless(self, body):
         """An anonymous event. Its time is one of a few that all players use, or it would show whose clock is a
@@ -910,7 +931,7 @@ class Player:
         while not done() and time.time() - last < seconds and time.time() - begin < LONGEST:
             try:
                 event = self.news(0.5)
-                if self.handle(event, json.loads(decrypt(self.round, event["content"]))):
+                if self.handle(event, load(decrypt(self.round, event["content"]))):
                     last = time.time()
             except (queue.Empty, *UNREADABLE):
                 pass        # nothing, or not a message of this round
@@ -920,7 +941,7 @@ class Player:
     def handle(self, event, m):
         name, kind = event["pubkey"], m["t"]
         if kind in ("component", "signature", "proof"):
-            mark = sha(json.dumps(m).encode())
+            mark = sha(dump(m))         # and what cannot be sent again is refused here
             if mark in self.seen:
                 return False    # the same one in another event
             self.seen.add(mark)
