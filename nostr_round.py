@@ -70,6 +70,7 @@ import secrets, socket, ssl, struct, subprocess, sys, threading, time
 from urllib.parse import urlparse
 
 import cashfusion_poc2 as poc
+poc.print = lambda *what, **how: None      # it prints every step of a proof, too much for a whole round
 
 KIND = 21059            # ephemeral, so relays pass it on and keep it for some minutes at most
 NOTE = 12230            # replaceable, so relays keep the latest note of each key
@@ -762,7 +763,7 @@ class Player:
             self.tell(["REQ", "round", self.subs["round"]])
             self.say(f"found {len(self.names)} players, this is {self.label(self.me)}, the hash picks "
                      f"{self.label(lead)} to send the round key")
-            secret = poc.make_player(self.slots, random.SystemRandom().randint(1, 3))
+            secret = self.coins()
             rows = b"".join(r.C + r.A + r.image for r in (s.register(self.rid) for s in secret))
             clock = [0, time.time()]
             def send():
@@ -917,6 +918,18 @@ class Player:
                     self.publish(have()[d])
             self.keep(lambda: known <= have().keys(), self.wait, each)
 
+    # What a coin and a signature is. Here they are the made up ones of the demo, regtest_round.py puts in real ones.
+    def coins(self):
+        return poc.make_player(self.slots, random.SystemRandom().randint(1, 3))
+
+    def detail(self, item): return {}               # what else goes with a component
+    def fits(self, item, m): return True            # and whether that belongs to it
+    def look_up(self, items): return items          # the components with a coin that is what its owner says
+    def sign(self, s, items, tx): return poc.sign(s.spend_secret, tx)
+    def signed(self, item, sig, items, tx): return poc.signed(item.spend, tx, sig)
+    def signable(self, items, tx, sigs): return poc.acceptable(items, tx, sigs)     # those that nobody keeps back
+    def send(self, items, tx, sigs): return {}      # the finished transaction
+
     def ring(self, phase, tx, items, secret):
         """The honest players clear themselves. Returns who did not."""
         ring, me, kept = poc.Ring(self.rid, tx, phase.encode(), items), self.me, {}
@@ -955,7 +968,7 @@ class Player:
                 continue
             item, proof = pool.submit(s)
             packets.append({"t": "component", "kind": item.kind, "digits": item.digits, "value": item.value,
-                            "P": item.P.hex(), "spend": item.spend.hex(), "proof": pack(proof)})
+                            "P": item.P.hex(), "spend": item.spend.hex(), "proof": pack(proof), **self.detail(item)})
         self.agree("proofs ready", pool.root)
         self.together("proofs ready", "components")
         self.publish_anonymously(packets)
@@ -963,7 +976,7 @@ class Player:
         def admit():
             while self.packets:
                 item, proof, m = self.packets.pop()
-                result = pool.receive(item, proof)
+                result = pool.receive(item, proof) if self.fits(item, m) else "invalid coin"
                 if result == "accepted":
                     kept[item.encode().hex()[:16]] = m
                 else:
@@ -978,34 +991,37 @@ class Player:
             return self.finish("STOP before signing", missing)
         if not poc.check_public(self.slots, items, self.regs):
             raise SystemExit("stopped: the round does not balance")
+        good = self.look_up(items)
+        if good != items:       # before anyone signs, because with all signatures anyone can send the transaction
+            return self.finish("BLAME", self.ring("blame", tx, good, secret))
 
-        spends = [{"t": "signature", "digits": s.item.digits, "sig": poc.sign(s.spend_secret, tx).hex()}
+        spends = [{"t": "signature", "digits": s.item.digits, "sig": self.sign(s, items, tx).hex()}
                   for s in secret if s.item.kind == "input"]
         self.together(self.step, "signatures")
         self.publish_anonymously(spends[1:] if self.cheat == "withhold" else spends)
         inputs = [i for i in items if i.kind == "input"]
-        valid = lambda: {i.digits: s for i in inputs for s in self.sigs.get(i.digits, ()) if poc.signed(i.spend, tx, s)}
+        valid = lambda: {i.digits: s for i in inputs for s in self.sigs.get(i.digits, ()) if self.signed(i, s, items, tx)}
         self.keep(lambda: len(valid()) == len(inputs), self.wait + self.late)
         self.say(f"{len(valid())}/{len(inputs)} signatures valid")
         eligible = [items]      # what was reported last, and not what arrives after that
         def signed():
-            eligible[0] = poc.acceptable(items, tx, valid())
+            eligible[0] = self.signable(items, tx, valid())
             return sha(b"".join(i.encode() for i in eligible[0]))
         self.settle("signatures", signed, lambda: {d: {"t": "signature", "digits": d, "sig": s.hex()} for d, s in valid().items()})
         if eligible[0] == items:
-            return self.finish("COMPLETE, no blame needed", [])
+            return self.finish("COMPLETE, no blame needed", [], self.send(items, tx, valid()))
         return self.finish("BLAME", self.ring("blame", tx, eligible[0], secret))
 
     def troubles(self):
         for why, count in sorted(self.refused.items()):
             self.say(f"{count} times {why}")
 
-    def finish(self, outcome, missing):
+    def finish(self, outcome, missing, facts={}):
         named = ", ".join(self.label(n) for n in missing)
         self.say(outcome + (f": no complete proof from {named}" if named else ""))
         self.troubles()
         print("RESULT " + json.dumps({"me": self.me, "players": self.names, "outcome": outcome, "missing": missing, "seconds": round(time.time() - (self.turn * self.wave or self.start)), "wave": self.turn,
-              "sent": self.sent, "received_mib": round(self.bytes_in / 2**20, 2), "largest_event": self.largest}), flush=True)
+              "sent": self.sent, "received_mib": round(self.bytes_in / 2**20, 2), "largest_event": self.largest, **facts}), flush=True)
         if self.states:     # somebody may have missed the last report, so wait until everyone is here
             self.mine["end"] = ["", 0]; self.report()
             self.keep(lambda: all("end" in self.states.get(n, ()) for n in self.names), self.wait)
@@ -1018,14 +1034,14 @@ def arrivals(a):
     early = a.players if a.players < 6 else (a.players + 1) // 2
     return [pick(0, left - a.wave / 6) if n < early else pick(left + 1, left + a.wave * 5 / 6) for n in range(a.players)]
 
-def launch(a):
+def launch(a, script=__file__, after=lambda results: True):
     """Starts the players. They get the relays and a name for the pool, and nothing else."""
-    relays, cheat = a.relay or [built_in_relay()], "withhold" if a.withhold else "omit" if a.omit else None
+    relays, cheat = a.relay or [built_in_relay()], next((c for c in ("withhold", "omit", "lie") if getattr(a, c, False)), None)
     print(f"{a.players} players x {a.slots} slots, {f'a wave every {a.wave} s, ' if a.wave else ''}{'over Tor, ' if a.tor else ''}relays: "
           + ", ".join(a.relay or ["built in"]), flush=True)
     if cheat:
-        print(f"one player will {cheat} one {'signature' if a.withhold else 'component'}")
-    command = [sys.executable, "-u", os.path.abspath(__file__), "--join", secrets.token_hex(8)]
+        print(f"one player will {cheat} {'about one coin' if cheat == 'lie' else 'one signature' if a.withhold else 'one component'}")
+    command = [sys.executable, "-u", os.path.abspath(script), "--join", secrets.token_hex(8)]
     for name in ("slots", "wait", "jitter", "tor_port", "wave", "work"):
         command += ["--" + name.replace("_", "-"), str(getattr(a, name))]
     command += ["--players", str(10 if a.wave else a.players)]
@@ -1061,12 +1077,13 @@ def launch(a):
             print(f"{max(r['seconds'] for r in members)} seconds{' after the start' if a.wave else ''}, {sum(r['sent'] for r in members)} events, largest "
                   f"{max(r['largest_event'] for r in members)} bytes, {max(r['received_mib'] for r in members)} MiB received per player")
         ok = ok and len(verdicts) == 1 and members[0]["missing"] == [accused] * (accused in group[1]) and len(members) == len(group[1])
+    ok = after(results) and ok
     print("as expected" if ok else "NOT as expected")
     return 0 if ok else 1
 
-if __name__ == "__main__":
+def main(kind=Player, script=__file__, options=lambda p: None, start=launch):
     sys.stdout.reconfigure(line_buffering=True)
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(description=sys.modules[kind.__module__].__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--players", type=int, help="3 if not given. With --join and --wave: the most in one group, 10 if not given")
     p.add_argument("--slots", type=int, default=23, help="slots per player, 4 to 23")
     p.add_argument("--relay", action="append", help="ws:// or wss:// address, can be repeated")
@@ -1083,7 +1100,7 @@ if __name__ == "__main__":
     p.add_argument("--work", type=int, default=0, metavar="BITS", help="proof of work on each note, only with --wave")
     p.add_argument("--cheat", help=argparse.SUPPRESS)
     p.add_argument("--arrive", type=float, default=0, help=argparse.SUPPRESS)
-    a = p.parse_args()
+    options(p); a = p.parse_args()
     a.players = a.players or (10 if a.join and a.wave else 3)
     if not 2 <= a.players <= (30 if a.wave and not a.join else 10) or not 4 <= a.slots <= 23 or a.silent and a.players < 4:
         p.error("choose 2 to 10 players and 4 to 23 slots, and at least 4 players with --silent")
@@ -1092,7 +1109,7 @@ if __name__ == "__main__":
     if a.join and not a.relay:
         p.error("--join needs a --relay that the other players use too")
     if a.join:
-        time.sleep(a.arrive); player = Player(a)
+        time.sleep(a.arrive); player = kind(a)
         try:
             player.run()
         except SystemExit as why:
@@ -1102,4 +1119,7 @@ if __name__ == "__main__":
         finally:
             player.leave()
     else:
-        sys.exit(launch(a))
+        sys.exit(start(a))
+
+if __name__ == "__main__":
+    main()
