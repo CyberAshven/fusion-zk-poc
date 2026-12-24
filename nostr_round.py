@@ -53,9 +53,10 @@ to do with each other.
 
 Lost messages: over Tor a connection can break in the middle of a round, or become very
 slow. So every player listens on a few of them, one for the short messages and the others
-for the large ones. One that broke, or brings less than 50 KB per second while messages
-are waiting, is replaced by a new one, and many relays then send what was missed, because
-they keep these messages for a few minutes. If the reports still differ, everybody says which components,
+for the large ones. The short messages also go out on the other connections, so that one
+that stalls does not hold them up. One that broke, or brings less than 50 KB per second
+while messages are waiting, is replaced by a new one, and many relays then send what was
+missed, because they keep these messages for a few minutes. If the reports still differ, everybody says which components,
 signatures or proofs it has, and two players that have a missing one send it again.
 Each of them can be checked by itself, so it does not matter who sends it. Nobody
 lists its own component or signature before a relay has returned it, so the list does
@@ -465,9 +466,11 @@ class Player:
                 ws = Socket.connect(url, self.tor, min(15 + 5*tries, 30))
                 ws.sock.settimeout(QUIET)       # beat() asks for a sign of life every 5 seconds
                 old, self.named[line] = self.named.get(line), ws
-                for name, what in list(self.subs.items()) if not lane else [("round", {"kinds": [KIND], "#p": [self.rooms[lane - 1]]})]:
-                    if old and name == "round":     # what may be missing. An anonymous message can say 20 seconds less
-                        what = {**what, "since": int(old.fine - 60 if lane else time.time() - 20)}
+                asks = list(self.subs.items()) if not lane else [("round", {"kinds": [KIND], "#p": [self.rooms[lane - 1]]}),
+                                                                 ("short", self.subs["round"])]
+                for name, what in asks:
+                    if old and name in ("round", "short"):     # what may be missing. An anonymous message can say 20 seconds less
+                        what = {**what, "since": int(old.fine - 60 if lane or name == "short" else time.time() - 20)}
                     ws.out.put(["REQ", name, what])
                 for message in self.note if not lane else []:
                     ws.out.put(message)
@@ -490,6 +493,7 @@ class Player:
                 old.out.get_nowait()
         except queue.Empty:
             old.out.put(["CLOSE", "round"])
+            old.out.put(["CLOSE", "short"])
         for body in list(old.unsure.values()):
             self.publish(body)
 
@@ -516,12 +520,19 @@ class Player:
         self.refused[why] = self.refused.get(why, 0) + 1
 
     def tell(self, message, lane=0, body=None):
-        """For all relays. With a body it goes out again if the connection fails before the relay confirms it."""
-        for url, ws in [(url, ws) for url, ws in list(self.named.items()) if type(url) is str]:
-            ws = self.named.get((url, lane), ws)
-            if body:
-                ws.unsure[message[1]["id"]] = body
-            ws.out.put(message)
+        """For all relays. With a body it goes out again if the connection fails before the relay confirms it.
+        The short messages of a round go out on every connection, so that one that stalls does not hold them up."""
+        for url in [key for key in list(self.named) if type(key) is str]:
+            if lane:
+                targets = [self.named.get((url, lane), self.named[url])]
+            elif message[0] == "EVENT":
+                targets = [self.named[url]] + [ws for key, ws in list(self.named.items()) if type(key) is tuple and key[0] == url]
+            else:
+                targets = [self.named[url]]
+            for ws in targets:
+                if body:
+                    ws.unsure[message[1]["id"]] = body
+                ws.out.put(message)
 
     def news(self, seconds):
         """The next event that is not a repeat. With two relays every event comes twice, and both count as received."""
@@ -818,6 +829,7 @@ class Player:
                 for lane, room in enumerate(self.rooms, 1):
                     if ws := self.named.get((url, lane)):       # from a try before this one
                         ws.out.put(["REQ", "round", {"kinds": [KIND], "#p": [room]}])
+                        ws.out.put(["REQ", "short", self.subs["round"]])
                     else:
                         threading.Thread(target=self.listen, args=(url, lane), daemon=True).start()
             self.say(f"found {len(self.names)} players, this is {self.label(self.me)}, the hash picks "

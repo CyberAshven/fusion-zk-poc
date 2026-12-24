@@ -8,7 +8,8 @@ flood  someone posts 300 junk notes and repeats every good one 50 times
 lossy  every player misses a part of all messages of the round, also when they are sent again. LOSS=0.1, or
        0.3 for only the components, signatures and proofs
 dead   at the start the connection of one player dies without a word
-slow   the first connection of every player for the large messages brings only 2 KB per second"""
+slow   the first connection of every player for the large messages brings only 2 KB per second
+control one player's connection for the short messages stops answering in the middle of the round"""
 import pathlib, sys; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import inspect, json, os, random, secrets, subprocess, threading, time
 import nostr_round as r
@@ -17,21 +18,29 @@ src = inspect.getsource(r.built_in_relay)
 a = "        return e[\"kind\"] in q[\"kinds\"]"; assert src.count(a) == 1
 src = src.replace(a, "        if hook(e, q, subs): return False\n" + a)
 order, start, victim, blind = [], [0], [None], set()
-a = "                msg = ws.recv()\n"; assert src.count(a) == 1; src = src.replace(a, a + "                stall(ws, subs)\n")
+a = "                msg = ws.recv()\n"; assert src.count(a) == 1; src = src.replace(a, a + "                stall(ws, subs, msg)\n")
 lost, dead, loss, reached = [0, 0], [None], float(os.environ.get("LOSS", "0.3")), {}
 def owner(q, subs):
     """The connection behind a query, and who listens on it."""
     ws = next((w for (w, s), x in list(subs.items()) if x is q), None)
     return ws, next((x["#p"][0] for (w, s), x in list(subs.items()) if w is ws and s == "mail"), None)
-def stall(ws, subs):
+control, closed, stopped = [], set(), [None]
+def stall(ws, subs, msg=None):
     if case == "slow":      # the first five that listen to nothing but large messages
         for w in {w for w, name in list(subs)}:
             if w not in large and len(large) < 5 and [n for x, n in list(subs) if x is w] == ["round"]: large.append(w)
+    if case == "control" and msg:
+        if msg[0] == "REQ" and msg[1] == "notes": control.append(ws)     # the connection for the short messages
+        elif ws in control and msg[0] == "CLOSE" and msg[1] in ("mail", "notes"): closed.add(ws)
+        elif stopped[0] is None and ws in closed and msg[0] == "EVENT" and msg[1]["kind"] == r.KIND:
+            stopped[0] = ws; print("control: the short-message connection of one player stops answering", flush=True)
+        if stopped[0] is ws: time.sleep(10**6)
     if case != "dead" or time.time() < start[0] - 1: return
     if dead[0] is None: dead[0] = ws
     if dead[0] is ws: time.sleep(10**6)
 def hook(e, q, subs):
     if case == "dead": return dead[0] is not None and owner(q, subs)[0] is dead[0]
+    if case == "control": return stopped[0] is not None and owner(q, subs)[0] is stopped[0]
     if case == "lossy" and e["kind"] == r.KIND and q["kinds"] == [r.KIND] and owner(q, subs)[1] != q["#p"][0] and \
             (loss < 0.3 or len(e["content"]) > 3000 or e["pubkey"] not in order):
         lost[1] += 1; gone = random.random() < loss; lost[0] += gone
@@ -82,5 +91,5 @@ for n, o in enumerate(out):
     x = next((json.loads(l[7:]) for _, l in o if l.startswith("RESULT ")), None)
     print(f"{case} | player {n + 1}{' (the one whose note was held back)' if x and x['me'] == victim[0] or not x and case == 'late' else ''}: " + (f"wave {x['wave'] * wave - start[0]:+d} s, {x['outcome']} with {len(x['players'])}, {x['seconds']} s" if x else f"no round, last line: {o[-1][1][9:] if o else ''}"))
 if case == "lossy": print(f"{lost[0]} of {lost[1]} deliveries were lost, {sum(not n for n in reached.values())} of {len(reached)} components and signatures reached nobody")
-if case in ("lossy", "dead", "slow"):
+if case in ("lossy", "dead", "slow", "control"):
     longest = max(out, key=len); print("\n".join(f"  {t:+6.1f} {l}" for t, l in longest if not l.startswith("RESULT")))
