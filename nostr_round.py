@@ -462,7 +462,7 @@ class Player:
         tries, line = 0, (url, lane) if lane else url
         while not self.over and (tries < 4 or self.named):
             try:
-                ws = Socket.connect(url, self.tor)
+                ws = Socket.connect(url, self.tor, min(15 + 5*tries, 30))
                 ws.sock.settimeout(QUIET)       # beat() asks for a sign of life every 5 seconds
                 old, self.named[line] = self.named.get(line), ws
                 for name, what in list(self.subs.items()) if not lane else [("round", {"kinds": [KIND], "#p": [self.rooms[lane - 1]]})]:

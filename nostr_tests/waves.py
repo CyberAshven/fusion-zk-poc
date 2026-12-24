@@ -367,7 +367,7 @@ for ws in (lazy, busy, post): ws.close()
 def dialing(fails, others):
     """How often a player dials a relay that is down for so many tries, and whether it gets there."""
     p = player(); p.named, p.tor, p.over = dict.fromkeys(others), 0, False; n, naps, real_connect, sleep = [0], [], r.Socket.connect, time.sleep
-    def connect(url, tor):
+    def connect(url, tor, seconds=30):
         n[0] += 1
         if n[0] <= fails: raise OSError("down")
         return real_connect(up, 0)

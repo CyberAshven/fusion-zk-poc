@@ -251,13 +251,15 @@ def start(a):
         print(f"regtest node {node('getnetworkinfo')['subversion']}, block {node('getblockcount')}, signing with 0x{0x61 if a.utxos else 0x41:x}", flush=True)
         os.environ["FUSION_NODE"] = json.dumps({"port": port, "auth": auth, "flag": 0x61 if a.utxos else 0x41})
         def after(results):
-            block = node("getblock", node("generatetoaddress", 1, mine)[0]); sent = [t for t in block["tx"] if t in {x.get("txid") for x in results}]
-            for x in results[:1]:
-                if x.get("txid"):
-                    print(f"block {block['height']} has the fusion {x['txid']}: {x['inputs']} inputs, {x['outputs']} outputs, {x['bytes']} bytes, {x['fee']} satoshis fee" if sent else "the fusion is NOT in the block")
-            if not sent: print(f"block {block['height']} has no fusion, {len(block['tx']) - 1} transactions besides the reward")
-            whole = all(x["outcome"].startswith("COMPLETE") for x in results)
-            return whole == bool(sent) and len({x.get("txid") for x in results}) == 1
+            block, rounds = node("getblock", node("generatetoaddress", 1, mine)[0]), lambda *more: {(tuple(x.get("players", ())), *map(x.get, more)) for x in results}
+            found = {x["txid"]: x for x in results if x.get("txid")}
+            deep = {txid: (node("gettxout", txid, 1) or {"confirmations": 0})["confirmations"] for txid in found}
+            for txid, x in found.items():
+                print(f"block {block['height'] + 1 - deep[txid]} has the fusion {txid}: {x['inputs']} inputs, {x['outputs']} outputs, {x['bytes']} bytes, {x['fee']} satoshis fee"
+                      if deep[txid] else f"the fusion {txid} is in NO block")
+            if not found:
+                print(f"block {block['height']} has no fusion, {len(block['tx']) - 1} transactions besides the reward")
+            return all(deep.values()) and len(rounds("txid")) == len(rounds()) and all(x["outcome"].startswith("COMPLETE") == bool(x.get("txid")) for x in results)
         return r.launch(a, __file__, after)
     finally:
         try: node("stop")
