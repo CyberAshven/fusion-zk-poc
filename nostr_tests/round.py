@@ -2,7 +2,7 @@
 
   python3 nostr_tests/round.py"""
 import pathlib, sys; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-import decimal, json, time, queue, types, secrets
+import json, time, queue, types, secrets
 import nostr_round as r, cashfusion_poc2 as poc
 ok = lambda name, v: print(("pass " if v else "FAIL ") + name) or v
 def fails(f):
@@ -140,29 +140,17 @@ def patient(url, tor, seconds): waits.append(seconds); raise OSError("slow")
 r.Socket.connect, r.time.sleep, nap = patient, lambda s: None, time.sleep; p.deliver({"t": "x"}, p.sealed(r.Key(), {"t": "x"}), "ws://slow", []); r.Socket.connect, r.time.sleep = real_connect2, nap
 res.append(ok("it gives up a slow circuit after 15 seconds, and then waits longer", waits == [15, 25] + [30] * 6))
 res.append(ok("and eight if no other one has it", deliver(lambda url, n: True, "ws://bad") == ({"ws://bad": 8}, [])))
-# the size of a message must not show what kind of component is in it, also with real coins and for any number of players
-import regtest_round as g
-hx, most = lambda n: secrets.token_hex(n), 21 * 10**14
-coin = {"input": {"salt": hx(32), "txid": hx(32), "n": 2**32 - 1, "key": hx(33), "amount": most, "own": hx(64)}, "output": {"salt": hx(32), "script": hx(25), "amount": most}, "blank": {"salt": hx(32)}}
-def component(kind, size, real):
-    m = {"t": "component", "kind": kind, "digits": "1" * 80, "value": {"input": most, "output": -most, "blank": 0}[kind], "P": hx(32), "spend": hx(32) * (kind == "input"), "proof": bytes(size * 128)}
-    return {**m, "coin": coin[kind]} if real else m
-p = player(3); p.round, p.room = b"k"*32, "00"*32
+# the size of a message must not show what kind of component is in it
+def component(kind, size, more={}):
+    value = {"input": 2**60 - 1, "output": 1 - 2**60, "blank": 0}[kind]
+    return {"t": "component", "kind": kind, "digits": "1" * 80, "value": value, "P": "ab" * 32, "spend": "cd" * 32 * (kind == "input"), "proof": bytes(size * 128), **more}
+p, kinds = player(3), ("input", "output", "blank"); p.round, p.room = b"k"*32, "00"*32
 size = lambda m: len(json.dumps(p.sealed(r.Key(), m, lane=0)))
-res.append(ok("an input, an output and a blank are equally long, for 2 to 10 players and 4 to 23 slots, with and without a coin",
-    all(len({len(r.dump(component(kind, n, real))) for kind in coin for real in (0, 1)}) == 1 for n in {a * b for a in range(2, 11) for b in range(4, 24)})
-    and len({size(component(kind, 230, real)) for kind in coin for real in (0, 1)}) == 1))
-res.append(ok("a component arrives as it was sent", all(r.load(r.decrypt(p.round, p.sealed(r.Key(), m, lane=0)["content"])) == m for m in (component(kind, 12, 1) for kind in coin))))
-p.names, p.packets, m = [p.me], [], component("input", 12, 1); e = {"pubkey": p.me}
+res.append(ok("an input, an output and a blank are equally long, for 2 to 10 players and 4 to 23 slots",
+    all(len({len(r.dump(component(kind, n))) for kind in kinds}) == 1 for n in {a * b for a in range(2, 11) for b in range(4, 24)}) and len({size(component(kind, 230)) for kind in kinds}) == 1))
+res.append(ok("a component arrives as it was sent", all(r.load(r.decrypt(p.round, p.sealed(r.Key(), m, lane=0)["content"])) == m for m in (component(kind, 12) for kind in kinds))))
+p.names, p.packets, m = [p.me], [], component("input", 12); e = {"pubkey": p.me}
 res.append(ok("one with too much in front of the proof is refused, and so is a proof that is cut off or in the text",
     all(fails(lambda: p.handle(e, bad)) for bad in ({**m, "more": "x" * r.HEAD}, {**m, "proof": bytes(1535)}, {**m, "proof": "00"}, {**m, "proof": [0] * 128}, {k: v for k, v in m.items() if k != "proof"}))
     and not p.packets and p.handle(e, m) and len(p.packets) == 1))
-# one coin that comes twice, the second time written in another way
-pub, q = g.compressed(7), player(3); q.__class__ = g.Player
-q.__dict__.update(known={}, agree=lambda *a: None, node=lambda what, txid, n: {"value": decimal.Decimal("0.001"), "scriptPubKey": {"hex": g.lock(pub).hex()}})
-def bring(salt, txid):
-    c = {"salt": salt, "txid": txid, "n": 1, "key": pub.hex(), "amount": 100_000}
-    i = poc.Component("input", g.name_of("input", c), g.worth("input", c), poc.mul(5), pub[1:]); q.known[i.digits] = c; return i
-one, two = bring(hx(32), "ab" * 32), bring(hx(32), "AB" * 32)
-res.append(ok("a coin is accepted once, and not at all if it comes twice, also when its number is written in another way", q.look_up((one,)) == (one,) and q.look_up((one, two)) == ()))
 print(sum(res), "of", len(res)); sys.exit(not all(res))

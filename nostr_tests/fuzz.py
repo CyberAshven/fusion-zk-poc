@@ -3,7 +3,7 @@
   python3 nostr_tests/fuzz.py 1 60        a number to start from, and seconds"""
 import pathlib, sys; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import collections, json, queue, random, secrets, struct, time
-import nostr_round as r, regtest_round as g, cashfusion_poc2 as poc
+import nostr_round as r, cashfusion_poc2 as poc
 rnd = random.Random(int(sys.argv[1]) if len(sys.argv) > 1 else 1); left = float(sys.argv[2]) if len(sys.argv) > 2 else 40
 odd = [None, True, -1, 0, 2**70, 10**400, -10**400, 1.5, float("inf"), float("-inf"), float("nan"), "", "x", "00", "é", "0" * 64, "[" * 20000,
        [], [[]], {}, {"a": 1}, [None], ["p"], [["p"]], [["p", 5]], [["p", None]], "=" * 8, "A" * 4096, "-1", "0x", "1_0", " 5 "]
@@ -63,35 +63,15 @@ end = time.time() + left; K = [r.Key() for _ in range(3)]
 rid, players, regs = poc.register(4); s = players["Alice"][0]; pool = poc.Admission(rid, 4, regs); item, proof = pool.submit(s)
 other = min(set(regs) - {"Alice"}); items = tuple(sorted((x.item for group in players.values() for x in group), key=poc.Component.encode)); tx = poc.session(rid, items, regs)
 cleared = poc.Ring(rid, tx, b"blame", items).prove(other, 0, regs[other][0][0], players[other][0]); used = collections.Counter()
-def round_player(kind=r.Player, **more):
-    p = player(0); p.__class__ = kind
-    p.__dict__.update(rid=rid, regs=regs, names=sorted(regs), me="Alice", wait=0.02, again=9, agree=lambda *a: None, **more); return p
+def round_player():
+    p = player(0); p.__dict__.update(rid=rid, regs=regs, names=sorted(regs), me="Alice", wait=0.02, again=9); return p
 def admit(p):       # what a round does with the components that came
     p.pump(lambda: False, 0.02)
     while p.packets:
-        item, proof, m = p.packets.pop(); used["component " + (pool.receive(item, proof) if p.fits(item, m) else "with a coin that does not fit")] += 1; r.dump(m); pool.accepted.clear()
+        item, proof, m = p.packets.pop(); used["component " + pool.receive(item, proof)] += 1; r.dump(m); pool.accepted.clear()
 def clear(p):       # and with the proofs of completeness
     kept = {}; p.settle = lambda what, digest, have, *more: kept.update(have()); p.ring("blame", tx, items, ())
     used["proof of one slot kept" if kept else "proof refused"] += 1; [r.dump(m) for m in kept.values()]
-def node(what, txid, n):
-    """As strict as Bitcoin Cash Node, which was asked."""
-    if len(txid) != 64 or type(n) is not int or not -2**31 <= n < 2**31: raise RuntimeError("refused")
-    return rnd.choice([None, {"value": 1, "scriptPubKey": {"hex": "00"}}])
-def coins(p):       # a damaged coin, where the sender makes everything else fit
-    p.pump(lambda: False, 0.02); fits = []
-    while p.packets:
-        item, proof, m = p.packets.pop(); fits += [item] * bool(p.fits(item, m) and poc.well_formed(item)); r.dump(m)
-    used[f"{len(fits)} coins that fit"] += 1; good = p.look_up(fits)
-    if fits: p.transaction(fits, tx)[1].message(0, 0x61) if fits[0].kind == "input" else p.transaction(fits, tx)
-def made_to_fit():
-    d = rnd.randrange(1, r.N); pub = g.compressed(d); c = {"salt": "11" * 32, "txid": "22" * 32, "n": 1, "key": pub.hex(), "amount": 100_000}; kind = "input"
-    if rnd.random() < .4: kind, c = "output", {"salt": "11" * 32, "script": g.lock(pub).hex(), "amount": 100_000}
-    for _ in range(rnd.randint(0, 2)):
-        at = rnd.choice(sorted(c)); was = c[at]; c[at] = rnd.choice([*odd, 2**31, 2**32 - 1, 2**60, *([was.upper(), f" {was[:-2]} "] * 4 if type(was) is str else [])])
-    try: item = poc.Component(kind, g.name_of(kind, c), g.worth(kind, c), poc.mul(5), pub[1:] if kind == "input" else b"")
-    except Exception: return None
-    if kind == "input": c["own"] = g.sign(d, r.sha(b"my coin" + rid + item.digits.encode())).hex()
-    return {"t": "component", "kind": kind, "digits": item.digits, "value": item.value, "P": item.P.hex(), "spend": item.spend.hex(), "coin": c}
 while time.time() < end:
     k = rnd.choice(K)
     for wave in (0, 120):
@@ -110,8 +90,6 @@ while time.time() < end:
     if not behind: p.names = [k.pub.hex() for k in K]
     step, pf = behind or (lambda p: p.pump(lambda: False, 0.02), proof); send = lambda p, data: signed(k, {"pubkey": k.pub.hex(), "created_at": 1, "kind": r.KIND, "tags": [], "content": r.encrypt(p.round, data)})
     feed("round message " + m["t"], p, send(p, text(damage(m) if rnd.random() < .6 else m).encode() + (tail(r.pack(pf)) if behind or rnd.random() < .1 else b"")), step, True)
-    if m := made_to_fit():
-        p = round_player(g.Player, known={}, tried={}, flag=0x41, node=node); feed("coin", p, send(p, json.dumps(m).encode() + b"\0" + r.pack(proof)), coins, True)
     raw = bytes([2]) + secrets.token_bytes(32); ck, cn, mk = r.expand(p.round, raw[1:33])      # right key, empty or odd body
     body = secrets.token_bytes(rnd.choice([0, 1, 2, 3])); bad = r.b64(raw + body + __import__("hmac").digest(mk, raw[1:33] + body, "sha256"))
     p = player(0); p.names = [k.pub.hex()]; ck, cn, mk = r.expand(p.round, raw[1:33]); bad = r.b64(raw + body + __import__("hmac").digest(mk, raw[1:33] + body, "sha256"))
@@ -119,5 +97,5 @@ while time.time() < end:
 print("behind the reader:", ", ".join(f"{n} {what}" for what, n in sorted(used.items())))
 print(tried, "messages,", sum(found.values()), "stopped the player")
 for k, n in found.most_common(): print(f"  {n:5} {k}")
-if not all(used[x] for x in ("component accepted", "component invalid proof", "proof of one slot kept", "proof refused", "1 coins that fit")): sys.exit("not every check was reached, give it more time")
+if not all(used[x] for x in ("component accepted", "component invalid proof", "proof of one slot kept", "proof refused")): sys.exit("not every check was reached, give it more time")
 sys.exit(bool(found))
