@@ -3,7 +3,7 @@
   python3 nostr_tests/coins.py 1 20        a number to start from, and seconds for the damaged coins"""
 import pathlib, sys; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import collections, decimal, random, secrets, time
-import nostr_round as r, regtest_round as g, cashfusion_poc2 as poc
+import amounts, nostr_round as r, regtest_round as g, cashfusion_poc2 as poc
 rnd = random.Random(int(sys.argv[1]) if len(sys.argv) > 1 else 1)
 left = float(sys.argv[2]) if len(sys.argv) > 2 else 20
 ok = lambda name, v: res.append(bool(v)) or print(("pass " if v else "FAIL ") + name)
@@ -44,6 +44,39 @@ thief = made("input", coin(7), 8)
 ok("the coin of somebody else does not fit",
    not p.fits(poc.Component("input", thief[0].digits, thief[0].value, thief[0].P, g.compressed(7)[1:]),
               {"coin": thief[1]}))
+
+# who plays with whom, from the sizes in the notes
+def together(offers, size=10):
+    """What each of them works out: its group, and the size of the outputs."""
+    found = {}
+    for me in offers:
+        p = player(None); p.__dict__.update(me=me, size=size, least=3, notes={n: n for n in offers})
+        p.suits = lambda n: set(offers[n]); found[me] = p.group_of(rnd.sample(sorted(offers), len(offers))), p.tier
+    return found
+small, large = [22_000, 33_000], [2_200_000, 3_300_000]
+got = together({**{f"s{n}": small for n in range(4)}, **{f"l{n}": large[1:] for n in range(3)}, "one": [470_000]})
+ok("small and large coins play apart, everybody works out the same, and one that fits nobody is alone",
+   all(got[f"s{n}"] == (["s0", "s1", "s2", "s3"], 22_000) for n in range(4)) and got["one"][0] == ["one"]
+   and all(got[f"l{n}"] == (["l0", "l1", "l2"], 3_300_000) for n in range(3)))
+got = together({f"{n:02}": small if n % 3 else large for n in range(30)}); each = {tuple(g) for g, _ in got.values()}
+ok("30 players become groups of at most 10, and everybody is in the one it works out",
+   sorted(map(len, each)) == [10, 10, 10] and all(got[n] == (list(g), got[g[0]][1]) for g in each for n in g))
+ok("sizes that are not sizes stop nobody",
+   together({"a": small, "b": small, "c": small, "d": ["x", None, True, -1, 1.5, float("nan"), float("inf"), 10**400, (),
+                                                       *small]})["a"] == (["a", "b", "c", "d"], 22_000))
+
+# the outputs that a player makes
+def makes(tier, count, slots, cheat=None):
+    p = player(None); p.__dict__.update(tier=tier, slots=slots, cheat=cheat)
+    p.purse = [(d, coin(d, amount=a)) for a in amounts.some_coins(tier, count, slots) for d in [rnd.randrange(1, r.N)]]
+    items = [s.item for s in p.coins()]; outs = [p.known[i.digits]["amount"] for i in items if i.kind == "output"]
+    least, most = amounts.outputs(count, slots)
+    return len(items) == slots and sum(i.value for i in items) == 0 and least <= len(outs) <= most and min(outs) >= 10_000 \
+        and sum(p.known[i.digits]["amount"] for i in items if i.kind == "input") - sum(c["amount"] for _, c in p.purse) \
+        == 1000 * (cheat == "lie")
+ok("coins and outputs come to zero with the fees, and the liar says 1000 satoshis more",
+   all(makes(rnd.choice(amounts.TIERS), rnd.randint(1, 3), slots, cheat) for slots in (4, 9, 23) for cheat in (None, "lie")
+       for _ in range(5)))
 
 # damaged coins, where the sender makes everything else fit. None of them may stop a player
 odd = [None, True, -1, 0, 1.5, 2**31, 2**32 - 1, 2**32, 2**60, 10**400, float("inf"), float("nan"), "", "x", "00",
