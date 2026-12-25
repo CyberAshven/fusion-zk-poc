@@ -2,9 +2,10 @@
 
 Everybody can see the amounts in a fusion, and the coins of each player pay exactly for its outputs and
 fees. With one output per player, as in cashfusion_poc2.py, that alone shows which inputs belong together.
-Electron Cash avoids this with tiers: all outputs of a round are of about the same size, and every player
-has at least 11 inputs and outputs. Its server offers the tiers, and starts the one with the most players.
-Without a server every player says which tiers fit its coins, and everybody works out the same groups.
+Electron Cash avoids this with tiers: the outputs of all players in a round are random amounts around the same
+size, and every player has at least 11 inputs and outputs together. Its server offers the tiers, and starts
+the one with the most players. Without a server every player says which tiers fit its coins, and everybody
+works out the same groups.
 
   python3 amounts.py                  how many ways to divide the inputs fit the amounts, for 3 players
   python3 amounts.py --players 10
@@ -23,7 +24,7 @@ DUST = 546
 
 def outputs(coins, slots=23):
     """How few and how many outputs go with so many coins. With 23 slots a player has at least 11 inputs and
-    outputs, as in Electron Cash."""
+    outputs together, as in Electron Cash."""
     return max(slots // 2 - coins, 1), slots - coins
 
 def fitting(coins, slots=23):
@@ -44,8 +45,8 @@ def groups(offers, least=3):
         left = {n: tiers for n, tiers in left.items() if tier not in tiers}
 
 def split(coins, tier, slots=23):
-    """Random outputs of about the size of the tier, that cost exactly what the coins bring. The sizes are drawn as
-    in Electron Cash (random_outputs_for_tier) until the coins are used up. Then all grow a little to fit exactly."""
+    """Random outputs that cost exactly what the coins bring. Their sizes are drawn around the tier as in Electron
+    Cash (random_outputs_for_tier) until the coins are used up. Then all grow a little to fit exactly."""
     if tier not in fitting(coins, slots):
         raise ValueError("these coins do not fit this tier")
     left, (least, most) = sum(coins) - IN * len(coins), outputs(len(coins), slots)

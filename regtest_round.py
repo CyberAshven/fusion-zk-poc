@@ -13,9 +13,10 @@ example from Bitcoin Cash Node. It starts a regtest node of its own in a new fol
 The options of nostr_round.py work here too, also --tor and --relay.
 
 What is real here: each player has 2 to 4 coins on keys of its own, and makes 7 to 21 outputs. These are
-of about the same size for all players, so the amounts do not show which coins belong together. That part
-is in amounts.py. In the last example half of the players have small coins and the others large ones. Each
-note says which sizes of outputs suit the player, and everybody works out the same groups from the notes.
+random amounts around the same size for all players, so that they do not show which coins belong together.
+That part is in amounts.py. In the last example half of the players have small coins and the others large
+ones. Each note says which sizes of outputs suit the player, and everybody works out the same groups from
+the notes.
 
 Every component is the same bytes as in Electron Cash, and the number that names it in cashfusion_poc2.py is
 a hash of those bytes, so the proofs cover the coin. An input also brings a signature of its key, so
@@ -186,7 +187,7 @@ class Player(r.Player):
         return [self.me]
 
     def coins(self):
-        """The coins, outputs of the size of the tier to new keys, and blanks for the rest."""
+        """The coins, outputs around the size of the tier to new keys, and blanks for the rest."""
         have = [(d, dict(c)) for d, c in self.purse]
         sizes = amounts.split([c["amount"] for _, c in have], self.tier, self.slots)
         if self.cheat == "lie":
