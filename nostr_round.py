@@ -802,11 +802,12 @@ class Player:
         if self.me not in names or who != first(names) or self.gone & set(names) \
                 or not self.least <= len(names) <= self.size:
             return False
-        if set(names) - self.notes.keys():      # a note that came late or not at all, so look at the copy
+        def complete(): return all(n in self.notes and tier in self.suits(self.notes[n]) for n in names)
+        if not complete():      # a note came late or not at all, or somebody posted two, so look at the copies
             for event in notes[:self.size]:
-                if who := self.counts(event):
-                    self.notes.setdefault(who, event)
-        return set(names) <= self.notes.keys() and all(tier in self.suits(self.notes[n]) for n in names)
+                if tier in self.suits(event):
+                    self.notes[self.counts(event)] = event
+        return complete()
 
     def invite(self, names, key, to):
         body = {"key": key.hex(), "players": names}

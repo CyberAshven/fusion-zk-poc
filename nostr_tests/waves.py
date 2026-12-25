@@ -236,17 +236,22 @@ def limits(n):
     return p.fair(head.pub.hex(), names, [], 0)
 ok("a list of 10 is accepted and one of 11 is not", limits(10) and not limits(11))
 ok("a list of 3 is accepted and one of 2 is not", limits(3) and not limits(2))
-def sizes(tier, *offers):
-    """Whether p accepts this size of outputs. The first offer is its own, and the last note comes with the key."""
+def sizes(tier, *offers, seen=None):
+    """Whether p accepts this size of outputs. The first offer is its own, and the last note comes with the key. With
+    seen, p has another note of that player already."""
     p, ks, names, head, notes, _ = table(len(offers)); before = p.turn * p.wave - 60
     more = [head] + [k for k in ks if k is not head]
     p.notes = {k.pub.hex(): note(p, k, before, tiers=t) for k, t in zip([p.key] + more, offers)}
     last = p.notes.pop(more[-1].pub.hex())
+    if seen: p.notes[more[-1].pub.hex()] = note(p, more[-1], before - 1, tiers=seen)
     p.inbox.put(r.wrap(head, p.key.pub, {"key": "11" * 32, "players": names, "tier": tier, "notes": [last]}))
     return used(p, 1.2) and p.tier == tier
 ok("a size of outputs that fits everybody is accepted", sizes(20, [10, 20], [20], [20, 30], [20]))
 ok("and one that does not fit somebody is not", not sizes(20, [10, 20], [20], [20], [10, 30])
    and not sizes(20, [10], [20], [20], [20]) and not sizes([20], [20], [20], [20], [20]))
+ok("a player that posts two different notes does not keep the others from playing",
+   sizes(20, [20], [20], [20], [20], seen=[10]) and sizes(20, [20], [20], [20], [10], seen=[20])
+   and not sizes(20, [20], [20], [20], [10], seen=[30]))
 ok("size 0 is one like the others", sizes(0, [0], [0], [0], [0]) and not sizes(20, [20], [20], [20], [0]))
 # two players saw different notes, so there are two lists
 while True:
