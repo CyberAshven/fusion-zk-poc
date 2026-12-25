@@ -78,6 +78,27 @@ ok("coins and outputs come to zero with the fees, and the liar says 1000 satoshi
    all(makes(rnd.choice(amounts.TIERS), rnd.randint(1, 3), slots, cheat) for slots in (4, 9, 23) for cheat in (None, "lie")
        for _ in range(5)))
 
+# sending the finished transaction
+def sends(there, refuses=None):
+    """Which questions the node gets, and how long that takes."""
+    asked, begin = [], time.time()
+    def node(what, *more):
+        asked.append(what)
+        if what == "sendrawtransaction" and refuses: raise RuntimeError(refuses)
+        return there if what == "gettxout" else None
+    p = player(node); p.__dict__.update(jitter=0.3, tier=22_000, slots=4, cheat=None)
+    p.keep = lambda done, seconds: [time.sleep(0.01) for _ in iter(done, True)]
+    p.purse = [(7, coin(7, amount=60_000))]; items = tuple(s.item for s in p.coins())
+    try: facts = p.send(items, b"x" * 32, {i.digits: bytes(64) for i in items if i.kind == "input"})
+    except SystemExit: return "stopped"
+    ins, outs = facts["amounts"]
+    return asked, time.time() - begin < 0.5 and facts["fee"] == sum(ins) - sum(outs) == 300 + 100 * len(outs)
+ok("a transaction that the node has already is not sent again, and otherwise once",
+   sends({"value": 1}) == (["gettxout"], True) and sends(None) == (["gettxout", "sendrawtransaction"], True))
+ok("another player may be faster, but a transaction that the node refuses stops the player",
+   sends(None, "txn-already-in-mempool") == (["gettxout", "sendrawtransaction"], True)
+   and sends(None, "bad-txns-in-belowout") == "stopped")
+
 # damaged coins, where the sender makes everything else fit. None of them may stop a player
 odd = [None, True, -1, 0, 1.5, 2**31, 2**32 - 1, 2**32, 2**60, 10**400, float("inf"), float("nan"), "", "x", "00",
        "\u00e9", [], {}, [None], "=" * 8, "A" * 4096]
