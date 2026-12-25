@@ -23,7 +23,9 @@ a hash of those bytes, so the proofs cover the coin. An input also brings a sign
 nobody can bring the coin of somebody else. Before anyone signs, every player looks up every coin. One
 that is not there or holds another amount is left out, and the players prove that they are complete for
 the rest. Then they sign one BCH transaction. Its first output has the hash of the round, like in
-Electron Cash. An input pays 300 satoshis for its place in the transaction, and an output 100.
+Electron Cash. An input pays 300 satoshis for its place in the transaction, and an output 100. When it is
+complete, everybody waits for a random time and sends it only if the node does not have it by then. If all
+sent it at once, that would show which nodes belong to the players.
 
 The proofs are still the ones of the POC, on Ristretto255. Demo only, never use real keys.
 """
@@ -263,13 +265,16 @@ class Player(r.Player):
     def send(self, items, tx, sigs):
         place, whole = self.transaction(items, tx)
         raw = whole.finished([sigs[d] for d in place], self.flag)
-        txid = hash256(raw)[::-1].hex()
+        txid, at = hash256(raw)[::-1].hex(), time.time() + rnd.uniform(0, self.jitter)
+        self.keep(lambda: time.time() > at, r.LONGEST)
+        there = self.node("gettxout", txid, 1)
         try:
-            self.node("sendrawtransaction", raw.hex())
+            if not there:
+                self.node("sendrawtransaction", raw.hex())
         except RuntimeError as why:
             if "already" not in str(why):
                 raise SystemExit(f"stopped: the node refused the transaction, {why}")
-        self.say(f"the node accepted transaction {txid}")
+        self.say(f"the node {'already has' if there else 'accepted'} transaction {txid}")
         ins, outs = [c["amount"] for c in whole.coins], [int.from_bytes(o[:8], "little") for o in whole.outs[1:]]
         return {"txid": txid, "inputs": len(ins), "outputs": len(outs), "bytes": len(raw), "fee": sum(ins) - sum(outs),
                 "amounts": [ins, outs]}
