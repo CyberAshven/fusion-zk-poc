@@ -452,6 +452,7 @@ class Late(Exception):
 
 class Player:
     rooms = ()          # the addresses for components, signatures and proofs, each with a connection of its own
+    tier = 0            # the size of the outputs. Here there is only one, in regtest_round.py the notes say which ones fit
     def __init__(self, a):
         self.key, self.size, self.least, self.slots = Key(), a.players, min(3, a.players), a.slots
         self.me, self.pool, self.hidden = self.key.pub.hex(), "zk-fusion-demo-" + a.join, a.hidden
@@ -669,8 +670,10 @@ class Player:
                 {"kinds": [WRAP], "#p": [k.pub.hex() for k in self.boxes()], "since": since - 2*86400}
                 if self.hidden else {"kinds": [NOTE], "#t": [self.pool], "since": since}}
 
+    def wish(self): return {"players": self.size, "slots": self.slots}      # what a note says
+
     def announce(self):
-        note, now = {"players": self.size, "slots": self.slots}, int(time.time())
+        note, now = self.wish(), int(time.time())
         self.notes[self.me] = now
         if self.hidden:
             event = wrap(self.key, self.boxes()[0].pub, note, WRAP, [["expiration", str(now + 3600)]], days=2)
@@ -699,14 +702,14 @@ class Player:
             who, when, m = unwrap(self.key, event)
             names, key = list(map(str, m["players"])), bytes.fromhex(m["key"])
             if self.timely(when) and len(key) == 32 and names == sorted(set(names)) and \
-                    (not self.wave or self.fair(who, names, m["notes"])):
-                self.invites[who] = names, key
+                    (not self.wave or self.fair(who, names, m["notes"], m.get("tier", 0))):
+                self.invites[who] = names, key, m.get("tier", 0)
         elif self.wave:
             if time.time() < self.turn * self.wave and (who := self.counts(event)):
                 self.notes.setdefault(who, event)
         else:
             who, when, note = self.opened(event)
-            if note == {"players": self.size, "slots": self.slots} and self.timely(when):
+            if note == self.wish() and self.timely(when):
                 self.notes[who] = max(when, self.notes.get(who, 0))
 
     def meet(self):
@@ -724,7 +727,7 @@ class Player:
             chosen = sorted(sorted(live, key=lambda n: sha(n.encode()))[:size]) if fits(size) else []
             if chosen != group:
                 group, since = chosen, now
-            for who, (names, key) in self.invites.items():
+            for who, (names, key, _) in self.invites.items():
                 if self.me in names and set(names) <= live and fits(len(names)) and who == first(names):
                     return names, key
             if self.me in group and now - since > self.margin / 2:
@@ -752,20 +755,24 @@ class Player:
             return None
         if mark(event) not in self.checked:
             who, when, note = self.opened(event)
-            memory = note.pop("memory", 0)
+            memory, tiers = note.pop("memory", 0), {*note.pop("tiers", [0])}
             good = self.turn_of(when) == self.turn and note == {"players": self.size, "slots": self.slots} and \
                 (not self.work or type(memory) is int
                  and memory_work(self.pool, self.wave, self.turn, who, memory) >= MEMORY_BITS)
-            self.checked[mark(event)] = who if good else None, when
-        who, when = self.checked[mark(event)]
+            self.checked[mark(event)] = who if good else None, when, tiers
+        who, when, _ = self.checked[mark(event)]
         return who if self.timely(when) else None
+
+    def suits(self, event):
+        """The sizes of outputs that fit whoever posted this note."""
+        return self.checked[mark(event)][2] if self.counts(event) else set()
 
     def enter(self):
         """A new key, and a note for the next wave that can still be reached."""
         self.group, self.invites, self.checked, self.seen, self.gone, self.ahead = [], {}, {}, set(), set(), 0
         while True:
             self.key = Key(); self.me = self.key.pub.hex()
-            self.turn, note = self.turn_of(time.time()), {"players": self.size, "slots": self.slots}
+            self.turn, note = self.turn_of(time.time()), self.wish()
             start = self.turn * self.wave
             if self.work:
                 note["memory"] = next(n for n in itertools.count()
@@ -790,8 +797,8 @@ class Player:
         order = sorted(names, key=lambda n: sha(whole + n.encode()))
         return next(sorted(order[i::many]) for i in range(many) if self.me in order[i::many])
 
-    def fair(self, who, names, notes):
-        """Whether to accept a round key: from the right player, for a list in which every note counts."""
+    def fair(self, who, names, notes, tier):
+        """Whether to accept a round key: from the right player, for a list in which every note counts and has the tier."""
         if self.me not in names or who != first(names) or self.gone & set(names) \
                 or not self.least <= len(names) <= self.size:
             return False
@@ -799,12 +806,12 @@ class Player:
             for event in notes[:self.size]:
                 if who := self.counts(event):
                     self.notes.setdefault(who, event)
-        return set(names) <= self.notes.keys()
+        return set(names) <= self.notes.keys() and all(tier in self.suits(self.notes[n]) for n in names)
 
     def invite(self, names, key, to):
         body = {"key": key.hex(), "players": names}
         if self.wave:       # with the notes, for a player that missed one
-            body["notes"] = [self.notes[n] for n in names]
+            body |= {"tier": self.tier, "notes": [self.notes[n] for n in names]}
         for n in to:
             self.publish(None, event=wrap(self.key, bytes.fromhex(n), body))
 
@@ -829,10 +836,10 @@ class Player:
                     since = now
                     if first(group) == self.me:
                         self.leave_if_silent(group)
-                        self.invites[self.me] = group, secrets.token_bytes(32)
-                        self.invite(*self.invites[self.me], [n for n in group if n != self.me])
+                        self.invites[self.me] = group, secrets.token_bytes(32), self.tier
+                        self.invite(*self.invites[self.me][:2], [n for n in group if n != self.me])
                 if now - since > self.margin / 2 and self.invites:      # the longest list, if some saw more notes
-                    self.group, key = max(self.invites.values(), key=lambda i: (len(i[0]), i[0]))
+                    self.group, key, self.tier = max(self.invites.values(), key=lambda i: (len(i[0]), i[0]))
                     return self.group, key
                 if now - since > self.margin / 2 + self.wait:
                     self.gone.add(first(group)); since = 0
@@ -1161,7 +1168,7 @@ def arrivals(a):
     early = a.players if a.players < 6 else (a.players + 1) // 2
     return [pick(0, left - a.wave / 6) if n < early else pick(left + 1, left + a.wave * 5 / 6) for n in range(a.players)]
 
-def launch(a, script=__file__, after=lambda results: True):
+def launch(a, script=__file__, after=lambda results: True, own=lambda n: []):
     """Starts the players. They get the relays and a name for the pool, and nothing else."""
     relays = a.relay or [built_in_relay()]
     cheat = next((c for c in ("withhold", "omit", "lie") if getattr(a, c, False)), None)
@@ -1177,8 +1184,8 @@ def launch(a, script=__file__, after=lambda results: True):
     command += [x for url in relays for x in ("--relay", url)] + ["--tor"]*a.tor + ["--hidden"]*a.hidden
     delays = arrivals(a) if a.wave else [0]*a.players
     cheats = lambda n: ["--cheat", "silent"] if a.silent else ["--cheat", cheat] if cheat and n == a.players - 1 else []
-    child = [subprocess.Popen(command + ["--arrive", str(delays[n])] + cheats(n), text=True, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT) for n in range(a.players)]
+    child = [subprocess.Popen(command + ["--arrive", str(delays[n])] + cheats(n) + own(n), text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT) for n in range(a.players)]
     print("output of one player:")
     out, shown = [], False
     for c in child:

@@ -1,18 +1,23 @@
 """Runs a round with real coins on regtest. The finished fusion goes to a node and into a block.
 
-Put this file next to nostr_round.py and cashfusion_poc2.py. It also needs bitcoind, for example
-from Bitcoin Cash Node. It starts a regtest node of its own in a new folder, and removes it at the end.
+Put this file next to nostr_round.py, amounts.py and cashfusion_poc2.py. It also needs bitcoind, for
+example from Bitcoin Cash Node. It starts a regtest node of its own in a new folder, and removes it at the end.
 
   python3 regtest_round.py --bitcoind /path/to/bitcoind
   python3 regtest_round.py --bitcoind ... --withhold     one player keeps back a signature
   python3 regtest_round.py --bitcoind ... --lie          one says a coin holds 1000 satoshis more than it does
   python3 regtest_round.py --bitcoind ... --utxos        sign with SIGHASH_UTXOS (0x61) instead of 0x41
   python3 regtest_round.py --bitcoind ... --players 10
+  python3 regtest_round.py --bitcoind ... --players 12 --wave 60 --tier 22000 --tier 2200000
 
 The options of nostr_round.py work here too, also --tor and --relay.
 
-What is real here: each player has 1 to 3 coins on keys of its own, and makes 1 to 3 outputs. Every
-component is the same bytes as in Electron Cash, and the number that names it in cashfusion_poc2.py is
+What is real here: each player has 2 to 4 coins on keys of its own, and makes 7 to 21 outputs. These are
+of about the same size for all players, so the amounts do not show which coins belong together. That part
+is in amounts.py. In the last example half of the players have small coins and the others large ones. Each
+note says which sizes of outputs suit the player, and everybody works out the same groups from the notes.
+
+Every component is the same bytes as in Electron Cash, and the number that names it in cashfusion_poc2.py is
 a hash of those bytes, so the proofs cover the coin. An input also brings a signature of its key, so
 nobody can bring the coin of somebody else. Before anyone signs, every player looks up every coin. One
 that is not there or holds another amount is left out, and the players prove that they are complete for
@@ -23,11 +28,13 @@ The proofs are still the ones of the POC, on Ristretto255. Demo only, never use 
 """
 import decimal, hashlib, http.client, json, os, random, secrets, shutil, socket, subprocess, sys, tempfile, time
 
+import amounts
 import cashfusion_poc2 as poc
 import nostr_round as r
+from amounts import IN, OUT, DUST
 from nostr_round import N, P, sha, times, plus, affine
 
-IN, OUT, DUST = 300, 100, 546
+TIER = 220_000
 rnd = random.SystemRandom()
 hash256 = lambda b: sha(sha(b))
 
@@ -148,29 +155,43 @@ class Node:
 
 class Player(r.Player):
     def __init__(self, a):
-        super().__init__(a); given = json.loads(os.environ["FUSION_NODE"])
+        given = json.loads(os.environ["FUSION_NODE"])
         self.node, self.flag = Node(given["port"], given["auth"]), given["flag"]
-        self.purse, self.known, self.tried = [], {}, {}
+        self.purse, self.known, self.tried, self.tier = [], {}, {}, a.tier[0] if a.tier else TIER
+        self.fill(amounts.some_coins(self.tier, rnd.randint(2, min(4, a.slots - 1)), a.slots))
+        self.tiers = amounts.fitting([c["amount"] for _, c in self.purse], a.slots) if a.wave else [self.tier]
+        super().__init__(a)
+
+    def fill(self, sizes):
+        """New coins from the node."""
+        for amount in sizes:
+            d = rnd.randrange(1, N); pub = compressed(d)
+            txid = self.node("sendtoaddress", address(pub), f"{decimal.Decimal(amount) / 10**8:.8f}")
+            outs = self.node("decoderawtransaction", self.node("gettransaction", txid)["hex"])["vout"]
+            n = next(o["n"] for o in outs if o["scriptPubKey"]["hex"] == lock(pub).hex())
+            self.purse.append((d, {"txid": bytes.fromhex(txid)[::-1].hex(), "n": n, "key": pub.hex(), "amount": amount}))
+        self.node("generatetoaddress", 1, self.node("getnewaddress"))
+
+    def wish(self): return {**super().wish(), "tiers": self.tiers}
+
+    def group_of(self, names):
+        """Everybody works out the same groups from the tiers in the notes."""
+        offers = {n: self.suits(self.notes[n]) & {*amounts.TIERS} for n in names}
+        for tier, group in amounts.groups(offers, self.least):
+            if self.me in group:
+                self.tier = tier
+                return super().group_of(group)
+        return [self.me]
 
     def coins(self):
-        """Coins from the node, outputs to new keys, and blanks for the rest."""
-        if not self.purse:
-            for _ in range(rnd.randint(1, 3)):
-                d, amount = rnd.randrange(1, N), rnd.randint(100_000, 5_000_000); pub = compressed(d)
-                txid = self.node("sendtoaddress", address(pub), f"{decimal.Decimal(amount) / 10**8:.8f}")
-                outs = self.node("decoderawtransaction", self.node("gettransaction", txid)["hex"])["vout"]
-                n = next(o["n"] for o in outs if o["scriptPubKey"]["hex"] == lock(pub).hex())
-                self.purse.append((d, {"txid": bytes.fromhex(txid)[::-1].hex(), "n": n, "key": pub.hex(), "amount": amount}))
-            self.node("generatetoaddress", 1, self.node("getnewaddress"))
+        """The coins, outputs of the size of the tier to new keys, and blanks for the rest."""
         have = [(d, dict(c)) for d, c in self.purse]
+        sizes = amounts.split([c["amount"] for _, c in have], self.tier, self.slots)
         if self.cheat == "lie":
-            have[0][1]["amount"] += 1000
-        left, parts = sum(worth("input", c) for _, c in have), []
-        for more in reversed(range(rnd.randint(1, min(3, self.slots - len(have))))):
-            parts.append(rnd.randint(DUST + OUT, left - more * (DUST + OUT)) if more else left); left -= parts[-1]
+            have[0][1]["amount"] += 1000; sizes[0] += 1000
         fresh = lambda: lock(compressed(rnd.randrange(1, N))).hex()
         entries = [("input", d, c) for d, c in have]
-        entries += [("output", None, {"script": fresh(), "amount": v - OUT}) for v in parts]
+        entries += [("output", None, {"script": fresh(), "amount": v}) for v in sizes]
         entries += [("blank", None, {})] * (self.slots - len(entries)); result = []
         for kind, d, c in entries:
             c, x = {"salt": secrets.token_hex(32), **c}, poc.rand()
@@ -248,14 +269,17 @@ class Player(r.Player):
             if "already" not in str(why):
                 raise SystemExit(f"stopped: the node refused the transaction, {why}")
         self.say(f"the node accepted transaction {txid}")
-        return {"txid": txid, "inputs": len(place), "outputs": len(whole.outs) - 1, "bytes": len(raw),
-                "fee": sum(c["amount"] for c in whole.coins) - sum(int.from_bytes(o[:8], "little") for o in whole.outs)}
+        ins, outs = [c["amount"] for c in whole.coins], [int.from_bytes(o[:8], "little") for o in whole.outs[1:]]
+        return {"txid": txid, "inputs": len(ins), "outputs": len(outs), "bytes": len(raw), "fee": sum(ins) - sum(outs),
+                "amounts": [ins, outs]}
 
 def start(a):
     """A new regtest node, a round, and a block. The block has the fusion if the round was complete, and nothing if not."""
-    program = shutil.which(a.bitcoind)
+    program, tiers = shutil.which(a.bitcoind), a.tier or [TIER]
     if not program:
         sys.exit("bitcoind not found, give its place with --bitcoind")
+    if len(tiers) > 1 and not a.wave:
+        sys.exit("players with different amounts only find each other with --wave")
     folder = tempfile.mkdtemp(prefix="fusion-regtest-")
     with socket.create_server(("127.0.0.1", 0)) as s: port = s.getsockname()[1]
     process = subprocess.Popen([program, "-regtest", f"-datadir={folder}", f"-rpcport={port}", "-server", "-listen=0",
@@ -280,11 +304,14 @@ def start(a):
                 print(f"block {block['height'] + 1 - deep[txid]} has the fusion {txid}: {x['inputs']} inputs, "
                       f"{x['outputs']} outputs, {x['bytes']} bytes, {x['fee']} satoshis fee"
                       if deep[txid] else f"the fusion {txid} is in NO block")
+                if sum(x["amounts"][0]) < 5 * 10**8:        # more would take too much memory
+                    fit, _, tried = amounts.divisions([x["amounts"]])
+                    print(f"{fit} of {tried} ways to divide its inputs in two fit its amounts")
             if not found:
                 print(f"block {block['height']} has no fusion, {len(block['tx']) - 1} transactions besides the reward")
             return all(deep.values()) and len(rounds("txid")) == len(rounds()) \
                 and all(x["outcome"].startswith("COMPLETE") == bool(x.get("txid")) for x in results)
-        return r.launch(a, __file__, after)
+        return r.launch(a, __file__, after, lambda n: ["--tier", str(tiers[n % len(tiers)])])
     finally:
         try: node("stop")
         except Exception: process.terminate()
@@ -294,6 +321,9 @@ def options(p):
     p.add_argument("--bitcoind", default="bitcoind", help="the node program")
     p.add_argument("--lie", action="store_true", help="one player says a coin holds more than it does")
     p.add_argument("--utxos", action="store_true", help="sign with SIGHASH_UTXOS, 0x61")
+    p.add_argument("--tier", type=int, action="append", choices=amounts.TIERS, metavar="SATOSHIS",
+                   help="the players get coins for outputs of about this size, 220000 if not given. "
+                        "With --wave there can be a few sizes, and the players take turns")
 
 if __name__ == "__main__":
     r.main(Player, __file__, options, start)

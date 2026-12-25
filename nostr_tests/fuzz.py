@@ -99,7 +99,7 @@ def clear(p):       # and with the proofs of completeness
 while time.time() < end:
     k = rnd.choice(K)
     for wave in (0, 120):
-        p = player(wave); note = {"players": 10, "slots": 4, "memory": 1}; now = int(time.time())
+        p = player(wave); note = {"players": 10, "slots": 4, "tiers": [0, 1], "memory": 1}; now = int(time.time())
         e = {"pubkey": k.pub.hex(), "created_at": now, "kind": r.NOTE, "tags": [["t", "t"]],
              "content": text(damage(note))}
         act = r.Player.gather if wave else r.Player.meet
@@ -110,7 +110,7 @@ while time.time() < end:
         feed(f"hidden note, wave {wave}", p, nested(k, p.boxes()[0].pub, text(damage(rumor)), r.WRAP), act)
         p = player(wave)
         names = sorted([p.me] + [x.pub.hex() for x in K])
-        inv = {"key": "11" * 32, "players": names, "notes": [signed(k, e)]}
+        inv = {"key": "11" * 32, "players": names, "tier": 0, "notes": [signed(k, e)]}
         rumor["content"] = text(damage(inv))
         feed(f"round key, wave {wave}", p,
              nested(k, p.key.pub, text(damage(rumor) if rnd.random() < .5 else rumor), r.KIND), act)

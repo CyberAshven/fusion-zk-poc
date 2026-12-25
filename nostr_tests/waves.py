@@ -231,10 +231,23 @@ def limits(n):
         head = next((k for k in more if k.pub.hex() == r.first(names)), None)
         if head: break
         ks = [r.Key() for _ in ks]
-    p.notes = {k.pub.hex(): note(p, k) for k in more}; p.notes[p.me] = note(p, p.key); p.group = names
-    return p.fair(head.pub.hex(), names, [])
+    before = p.turn * p.wave - 60
+    p.notes = {k.pub.hex(): note(p, k, before) for k in more + [p.key]}; p.group = names
+    return p.fair(head.pub.hex(), names, [], 0)
 ok("a list of 10 is accepted and one of 11 is not", limits(10) and not limits(11))
 ok("a list of 3 is accepted and one of 2 is not", limits(3) and not limits(2))
+def sizes(tier, *offers):
+    """Whether p accepts this size of outputs. The first offer is its own, and the last note comes with the key."""
+    p, ks, names, head, notes, _ = table(len(offers)); before = p.turn * p.wave - 60
+    more = [head] + [k for k in ks if k is not head]
+    p.notes = {k.pub.hex(): note(p, k, before, tiers=t) for k, t in zip([p.key] + more, offers)}
+    last = p.notes.pop(more[-1].pub.hex())
+    p.inbox.put(r.wrap(head, p.key.pub, {"key": "11" * 32, "players": names, "tier": tier, "notes": [last]}))
+    return used(p, 1.2) and p.tier == tier
+ok("a size of outputs that fits everybody is accepted", sizes(20, [10, 20], [20], [20, 30], [20]))
+ok("and one that does not fit somebody is not", not sizes(20, [10, 20], [20], [20], [10, 30])
+   and not sizes(20, [10], [20], [20], [20]) and not sizes([20], [20], [20], [20], [20]))
+ok("size 0 is one like the others", sizes(0, [0], [0], [0], [0]) and not sizes(20, [20], [20], [20], [0]))
 # two players saw different notes, so there are two lists
 while True:
     p, ks, names, head, notes, un = table(5, missing=0)
@@ -248,7 +261,7 @@ ok("with two lists everyone takes the longer one", listen(p, 3) == (names, KEY))
 p, ks, names, _, notes, _ = table(4, lead="me"); got = listen(p, 3)
 ok("the picked player sends the key and all notes to each of the others",
    got and got[0] == names and len(p.out) == 3 and all(
-    r.unwrap(k, e)[2] == {"key": got[1].hex(), "players": names, "notes": [notes[x] for x in names]} for k,
+    r.unwrap(k, e)[2] == {"key": got[1].hex(), "players": names, "tier": 0, "notes": [notes[x] for x in names]} for k,
     e in ((k, next(e for e in p.out if ["p", k.pub.hex()] in e["tags"])) for k in ks)))
 p, ks, names, head, notes, _ = table(4); p.wait = 0.3
 listen(p, 1.2)
