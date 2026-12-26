@@ -30,8 +30,8 @@ def fusion_txids(node, start_height, end_height):
         block = node("getblock", node("getblockhash", height))
         for txid in block["tx"][1:]:
             tx = node("decoderawtransaction", node("getrawtransaction", txid, False, block["hash"]))
-            if tx["vout"][0]["scriptPubKey"]["hex"].startswith("6a0446555a00"):
-                found[txid] = (height, len(tx["vin"]), len(tx["vout"]) - 1)
+            op_ret = sum(1 for v in tx["vout"] if v["scriptPubKey"]["hex"].startswith("6a"))
+            found[txid] = (height, len(tx["vin"]), len(tx["vout"]), op_ret)
     return found
 
 
@@ -100,11 +100,11 @@ def check_mined(node, mine, start_height, results, expected_groups):
     end_height = node("generatetoaddress", 1, mine) and node("getblockcount")
     mined = fusion_txids(node, start_height, end_height)
     want = {res["txid"] for res in results.values() if res and res.get("txid")}
-    ok = len(want) == expected_groups and want <= mined.keys()
+    ok = len(want) == expected_groups and want <= mined.keys() and all(mined[t][3] == 0 for t in want)
     for txid in sorted(want):
         if txid in mined:
-            h, ins, outs = mined[txid]
-            print(f"  mined in block {h}: {txid} ({ins} inputs, {outs} outputs)")
+            h, ins, outs, op_ret = mined[txid]
+            print(f"  mined in block {h}: {txid} ({ins} inputs, {outs} outputs, {op_ret} OP_RETURN)")
         else:
             print(f"  MISSING from blocks {start_height + 1}..{end_height}: {txid}")
     return ok

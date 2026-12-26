@@ -24,9 +24,11 @@ try:
         block = node("getblock", node("getblockhash", height))
         for t in block["tx"][1:]:
             tx = node("decoderawtransaction", node("getrawtransaction", t, False, block["hash"]))
-            if tx["vout"][0]["scriptPubKey"]["hex"].startswith("6a0446555a00"):      # OP_RETURN with FUZ
+            op_ret = sum(1 for v in tx["vout"] if v["scriptPubKey"]["hex"].startswith("6a"))
+            if len(tx["vin"]) >= 3 and len(tx["vout"]) >= 3 and op_ret == 0:
                 fusions += 1
-                print(f"block {block['height']} has the fusion {t}: {len(tx['vin'])} inputs, {len(tx['vout']) - 1} outputs")
+                print(f"block {block['height']} has the fusion {t}: {len(tx['vin'])} inputs, "
+                      f"{len(tx['vout'])} outputs, 0 OP_RETURN")
     print(f"{fusions} fusions in blocks {start_height + 1}..{last_height}")
 finally:
     try: node("stop"); process.wait(60)
