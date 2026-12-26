@@ -15,16 +15,19 @@ try:
         try: auth = open(f"{folder}/regtest/.cookie").read(); node = g.Node(port, auth); node("getblockcount"); break
         except (OSError, RuntimeError, ValueError): pass
     mine = node("getnewaddress"); node("generatetoaddress", 101, mine)
+    start_height = node("getblockcount")
     env = {**os.environ, "SCRIPT": "regtest_round.py",
            "FUSION_NODE": json.dumps({"port": port, "auth": auth, "flag": 0x41})}
     code = subprocess.run(sys.argv[2:], env=env).returncode
-    block, fusions = node("getblock", node("generatetoaddress", 1, mine)[0]), 0
-    for t in block["tx"][1:]:
-        tx = node("decoderawtransaction", node("getrawtransaction", t, False, block["hash"]))
-        if tx["vout"][0]["scriptPubKey"]["hex"].startswith("6a0446555a00"):      # OP_RETURN with FUZ
-            fusions += 1
-            print(f"block {block['height']} has the fusion {t}: {len(tx['vin'])} inputs, {len(tx['vout']) - 1} outputs")
-    print(f"{fusions} fusions in block {block['height']}")
+    last_height, fusions = node("generatetoaddress", 1, mine) and node("getblockcount"), 0
+    for height in range(start_height + 1, last_height + 1):
+        block = node("getblock", node("getblockhash", height))
+        for t in block["tx"][1:]:
+            tx = node("decoderawtransaction", node("getrawtransaction", t, False, block["hash"]))
+            if tx["vout"][0]["scriptPubKey"]["hex"].startswith("6a0446555a00"):      # OP_RETURN with FUZ
+                fusions += 1
+                print(f"block {block['height']} has the fusion {t}: {len(tx['vin'])} inputs, {len(tx['vout']) - 1} outputs")
+    print(f"{fusions} fusions in blocks {start_height + 1}..{last_height}")
 finally:
     try: node("stop"); process.wait(60)
     except Exception: process.terminate()

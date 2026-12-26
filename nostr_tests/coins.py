@@ -15,7 +15,7 @@ full = {"input": {"salt": hx(32), "txid": hx(32), "n": 2**32 - 1, "key": hx(33),
         "output": {"salt": hx(32), "script": hx(25), "amount": most}, "blank": {"salt": hx(32)}}
 def message(kind, coin, value, spend, digits="1" * 80, size=12):
     return {"t": "component", "kind": kind, "digits": digits, "value": value, "P": "ab" * 32, "spend": spend,
-            "coin": coin, "proof": bytes(size * 128)}
+            "coin": coin, "proof": bytes(32 + size * 64)}
 ok("an input, an output and a blank are equally long, for 2 to 10 players and 4 to 23 slots",
    all(len({len(r.dump(message(kind, coin, -most * (kind == "output"), hx(32) * (kind == "input"), size=n)))
     for kind, coin in full.items()}) == 1 for n in {a * b for a in range(2, 11) for b in range(4, 24)}))

@@ -3,7 +3,7 @@
   python3 nostr_tests/fuzz.py 1 60        a number to start from, and seconds"""
 import pathlib, sys; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import collections, json, queue, random, secrets, struct, time
-import nostr_round as r, cashfusion_poc2 as poc
+import nostr_round as r, cashfusion_poc2 as poc, smaller_proofs as sp
 rnd = random.Random(int(sys.argv[1]) if len(sys.argv) > 1 else 1)
 left = float(sys.argv[2]) if len(sys.argv) > 2 else 40
 odd = [None, True, -1, 0, 2**70, 10**400, -10**400, 1.5, float("inf"), float("-inf"), float("nan"), "", "x", "00", "é",
@@ -77,12 +77,12 @@ def feed(name, p, event, act, ends=False):
 end = time.time() + left; K = [r.Key() for _ in range(3)]
 rid, players, regs = poc.register(4)
 s = players["Alice"][0]
-pool = poc.Admission(rid, 4, regs)
+pool = sp.Admission(rid, 4, regs)
 item, proof = pool.submit(s)
 other = min(set(regs) - {"Alice"})
 items = tuple(sorted((x.item for group in players.values() for x in group), key=poc.Component.encode))
 tx = poc.session(rid, items, regs)
-cleared = poc.Ring(rid, tx, b"blame", items).prove(other, 0, regs[other][0][0], players[other][0])
+cleared = sp.Ring(rid, tx, b"blame", items).prove(other, 0, regs[other][0][0], players[other][0])
 used = collections.Counter()
 def round_player():
     p = player(0); p.__dict__.update(rid=rid, regs=regs, names=sorted(regs), me="Alice", wait=0.02, again=9); return p

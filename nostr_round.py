@@ -73,10 +73,11 @@ Some relays only show private messages after a login, which this does not do, so
 Demo only, like the file it runs. Never use real keys.
 """
 import argparse, base64, ctypes as ct, hashlib, hmac, itertools, json, os, queue, random
-import secrets, socket, ssl, struct, subprocess, sys, threading, time
+import secrets, socket, ssl, struct, subprocess, sys, threading, time, zlib
 from urllib.parse import urlparse
 
 import cashfusion_poc2 as poc
+import smaller_proofs as sp
 poc.print = lambda *what, **how: None      # it prints every step of a proof, too much for a whole round
 
 KIND = 21059            # ephemeral, so relays pass it on and keep it for some minutes at most
@@ -282,6 +283,8 @@ class Socket:
         self.unsure = {}                # what the relay has not confirmed yet
         self.asked, self.fine = None, time.time()       # when the open ping was sent, and the last one with an answer
         self.moved = self.before = 0    # bytes in both directions, now and at that ping
+        self.wire_in = self.last_at = 0
+        self.deflate, self.unzip = False, None
         self.patience, self.replaced = 10, False
 
     @classmethod
@@ -302,17 +305,20 @@ class Socket:
             s = ssl.create_default_context().wrap_socket(s, server_hostname=u.hostname)
         s.sendall((f"GET {u.path or '/'} HTTP/1.1\r\nHost: {u.hostname}\r\nUpgrade: websocket\r\n"
                    f"Connection: Upgrade\r\nSec-WebSocket-Key: {b64(secrets.token_bytes(16))}\r\n"
-                   "Sec-WebSocket-Version: 13\r\n\r\n").encode())
+                   "Sec-WebSocket-Version: 13\r\n"
+                   "Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover; server_no_context_takeover\r\n\r\n").encode())
         ws = cls(s, True)
         if b" 101 " not in ws.file.readline():
             raise OSError("relay refused the connection")
-        while ws.file.readline().strip():
-            pass
+        while line := ws.file.readline().strip():
+            low = line.lower()
+            if low.startswith(b"sec-websocket-extensions:") and b"permessage-deflate" in low:
+                ws.deflate, ws.unzip = True, zlib.decompressobj(-15)
         return ws
 
-    def frame(self, op, data):
+    def frame(self, op, data, rsv=0):
         n, m = len(data), 128 if self.client else 0
-        head = bytes([128 | op]) + (bytes([m | n]) if n < 126 else
+        head = bytes([128 | rsv | op]) + (bytes([m | n]) if n < 126 else
                bytes([m | 126]) + struct.pack(">H", n) if n < 65536 else bytes([m | 127]) + struct.pack(">Q", n))
         if self.client:
             mask = secrets.token_bytes(4)
@@ -322,30 +328,43 @@ class Socket:
         self.moved += n
 
     def send(self, obj):
-        self.frame(1, json.dumps(obj, separators=(",", ":")).encode())
+        raw = json.dumps(obj, separators=(",", ":")).encode()
+        if self.deflate:
+            c = zlib.compressobj(6, zlib.DEFLATED, -15)
+            payload = (c.compress(raw) + c.flush(zlib.Z_SYNC_FLUSH))[:-4]
+            self.frame(1, payload, 0x40)
+        else:
+            self.frame(1, raw)
 
     def recv(self):
-        whole = b""
+        whole, compressed = b"", False
         while True:
             head = self.file.read(2)
             if len(head) < 2 or head[0] & 15 == 8:
                 raise OSError("closed")
-            n = head[1] & 127
+            n, ext_len = head[1] & 127, 0
             if n > 125:
-                n = int.from_bytes(self.file.read(2 if n == 126 else 8), "big")
+                ext_len = 2 if n == 126 else 8
+                n = int.from_bytes(self.file.read(ext_len), "big")
             mask = self.file.read(4) if head[1] & 128 else None
             data = self.file.read(n)
+            self.wire_in += len(head) + ext_len + (4 if mask else 0) + len(data)
             self.moved += n
             if mask:
                 pad = (mask * (n//4 + 1))[:n]
                 data = (int.from_bytes(data, "big") ^ int.from_bytes(pad, "big")).to_bytes(n, "big")
-            if head[0] & 15 == 9:
+            op = head[0] & 15
+            if op == 9:
                 self.out.put(data)
-            elif head[0] & 15 == 10:
+            elif op == 10:
                 self.asked, self.fine = None, self.asked or self.fine       # everything sent before it is here too
             else:
+                if not whole:
+                    compressed = bool(head[0] & 0x40)
                 whole += data
                 if head[0] & 128:
+                    if compressed:
+                        whole = self.unzip.decompress(whole + b"\x00\x00\xff\xff")
                     return json.loads(whole)
 
     def drain(self):
@@ -378,12 +397,18 @@ def built_in_relay():
             all(any((k[1], v) in tags for v in q[k]) for k in q if k[0] == "#")
     def serve(sock):
         ws = Socket(sock, False)
-        accept = ""
+        accept, want_deflate = "", False
         while line := ws.file.readline().strip():
-            if line.lower().startswith(b"sec-websocket-key:"):
+            low = line.lower()
+            if low.startswith(b"sec-websocket-key:"):
                 accept = b64(hashlib.sha1(line.split(b":")[1].strip() + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+            elif low.startswith(b"sec-websocket-extensions:") and b"permessage-deflate" in low:
+                want_deflate = True
+        ext = "Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover; server_no_context_takeover\r\n" if want_deflate else ""
+        if want_deflate:
+            ws.deflate, ws.unzip = True, zlib.decompressobj(-15)
         sock.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                      f"Sec-WebSocket-Accept: {accept}\r\n\r\n").encode())
+                      f"Sec-WebSocket-Accept: {accept}\r\n{ext}\r\n").encode())
         threading.Thread(target=ws.drain, daemon=True).start()
         try:
             while True:
@@ -423,14 +448,7 @@ def built_in_relay():
     return f"ws://127.0.0.1:{server.getsockname()[1]}"
 
 # --- one player -------------------------------------------------------------
-def pack(proof):
-    return b"".join(poc.enc(k) for branch in proof for k in branch)
-
-def unpack(raw):
-    if len(raw) % 128:
-        raise ValueError("not a proof")
-    k = [int.from_bytes(raw[i:i+32], "little") for i in range(0, len(raw), 32)]
-    return tuple(tuple(k[i:i+4]) for i in range(0, len(k), 4))
+pack, unpack = sp.pack, sp.unpack
 
 def dump(m):
     """A message as bytes. A proof stands behind the rest as it is, because as text it would be a third longer. So a
@@ -452,6 +470,7 @@ class Late(Exception):
 
 class Player:
     rooms = ()          # the addresses for components, signatures and proofs, each with a connection of its own
+    wire_bytes = 0
     def __init__(self, a):
         self.key, self.size, self.least, self.slots = Key(), a.players, min(3, a.players), a.slots
         self.me, self.pool, self.hidden = self.key.pub.hex(), "zk-fusion-demo-" + a.join, a.hidden
@@ -462,7 +481,7 @@ class Player:
         self.jitter, self.cheat = a.jitter, a.cheat
         self.late = a.jitter + 30 * a.tor       # what an anonymous message may need: its random delay, and a second circuit
         self.start, self.inbox, self.seen = time.time(), queue.Queue(), set()
-        self.sent = self.bytes_in = self.largest = 0
+        self.sent = self.bytes_in = self.wire_bytes = self.largest = 0
         self.notes, self.gone, self.names = {}, set(), []
         self.packets, self.sigs, self.proofs, self.refused, self.states = [], {}, [], {}, {}
         self.named, self.note, self.posts, self.over, self.awaited = {}, [], [], False, list
@@ -496,7 +515,7 @@ class Player:
                 for name, what in self.asks(lane):
                     # what may be missing. An anonymous message can say 20 seconds less
                     if old and name in ("round", "large"):
-                        what = {**what, "since": int(old.fine - 60 if name == "large" else time.time() - 20)}
+                        what = {**what, "since": int(max(old.fine, old.last_at) - 25 if name == "large" else time.time() - 20)}
                     ws.out.put(["REQ", name, what])
                 for message in self.note if not lane else []:
                     ws.out.put(message)
@@ -533,8 +552,13 @@ class Player:
         begin = time.time()
         try:
             while True:
+                before = ws.wire_in
                 msg = ws.recv()
+                self.wire_bytes += ws.wire_in - before
                 if msg[0] == "EVENT":
+                    created = msg[2].get("created_at") if isinstance(msg[2], dict) else None
+                    if isinstance(created, int):
+                        ws.last_at = max(ws.last_at, min(created, int(time.time()) + AHEAD))
                     self.inbox.put(msg[2])
                 elif msg[0] == "OK" and msg[2] is True:
                     ws.unsure.pop(msg[1], None)
@@ -1055,7 +1079,7 @@ class Player:
 
     def ring(self, phase, tx, items, secret):
         """The honest players clear themselves. Returns who did not."""
-        ring, me, kept = poc.Ring(self.rid, tx, phase.encode(), items), self.me, {}
+        ring, me, kept = sp.Ring(self.rid, tx, phase.encode(), items), self.me, {}
         slot = lambda name, i: f"{self.names.index(name) + 1}.{i}"
         if all(s.item in items for s in secret):
             for i, (row, s) in enumerate(zip(self.regs[me][0], secret)):
@@ -1078,7 +1102,7 @@ class Player:
         total = self.slots * len(self.names)
         if not poc.check_regs(self.slots, self.regs):
             raise SystemExit("stopped: two players registered the same key image")
-        pool = poc.Admission(self.rid, self.slots, self.regs)
+        pool = sp.Admission(self.rid, self.slots, self.regs)
         self.agree("registrations", pool.root, send)
         self.note = []
         for name in ("mail", "notes"):
@@ -1106,16 +1130,18 @@ class Player:
                     kept[item.encode().hex()[:16]] = m
                 else:
                     rejected.append(result)
-        self.keep(lambda: len(pool.accepted) == total, self.wait + self.late, admit)
+        self.pump(lambda: len(pool.accepted) == total, self.wait + self.late, admit)
         self.say(f"accepted {len(kept)}/{total} components, {len(rejected)} rejected, every proof checked here")
         transaction = lambda: poc.session(self.rid, pool.snapshot(), self.regs)
         self.step = self.settle("components", transaction, lambda: kept, admit)
         items, tx = pool.snapshot(), transaction()
-        missing = self.ring("validation", tx, items, secret)
-        if len(items) < total or missing:
+        if len(items) < total:
+            missing = self.ring("validation", tx, items, secret)
             return self.finish("STOP before signing", missing)
         if not poc.check_public(self.slots, items, self.regs):
             raise SystemExit("stopped: the round does not balance")
+        if not all(s.item in items for s in secret):
+            self.halt("signatures", SystemExit("stopped: own component missing from round"))
         good = self.look_up(items)
         if good != items:       # before anyone signs, because with all signatures anyone can send the transaction
             return self.finish("BLAME", self.ring("blame", tx, good, secret))
@@ -1126,7 +1152,7 @@ class Player:
         self.publish_anonymously(spends[1:] if self.cheat == "withhold" else spends)
         inputs = [i for i in items if i.kind == "input"]
         valid = lambda: {i.digits: s for i in inputs for s in self.sigs.get(i.digits, ()) if self.signed(i, s, items, tx)}
-        self.keep(lambda: len(valid()) == len(inputs), self.wait + self.late)
+        self.pump(lambda: len(valid()) == len(inputs), self.wait + self.late)
         self.say(f"{len(valid())}/{len(inputs)} signatures valid")
         eligible = [items]      # what was reported last, and not what arrives after that
         def signed():
@@ -1148,7 +1174,8 @@ class Player:
         self.troubles()
         print("RESULT " + json.dumps({"me": self.me, "players": self.names, "outcome": outcome, "missing": missing,
               "seconds": round(time.time() - (self.turn * self.wave or self.start)), "wave": self.turn, "sent": self.sent,
-              "received_mib": round(self.bytes_in / 2**20, 2), "largest_event": self.largest, **facts}), flush=True)
+              "received_mib": round(self.bytes_in / 2**20, 2), "wire_mib": round(self.wire_bytes / 2**20, 2),
+              "largest_event": self.largest, **facts}), flush=True)
         if self.states:     # somebody may have missed the last report, so wait until everyone is here
             self.mine["end"] = ["", 0]; self.report()
             self.keep(lambda: all("end" in self.states.get(n, ()) for n in self.names), self.wait)
@@ -1206,9 +1233,10 @@ def launch(a, script=__file__, after=lambda results: True):
         print(f"{'every player reached the same result' if len(verdicts) == 1 else 'PLAYERS DISAGREE'}: "
               f"{sorted(v[0] for v in verdicts)}")
         if all("seconds" in r for r in members):
+            wire = f" ({max(r['wire_mib'] for r in members)} MiB wire)" if all("wire_mib" in r for r in members) else ""
             print(f"{max(r['seconds'] for r in members)} seconds{' after the start' if a.wave else ''}, "
                   f"{sum(r['sent'] for r in members)} events, largest {max(r['largest_event'] for r in members)} bytes, "
-                  f"{max(r['received_mib'] for r in members)} MiB received per player")
+                  f"{max(r['received_mib'] for r in members)} MiB received{wire} per player")
         ok = ok and len(verdicts) == 1 and members[0]["missing"] == [accused] * (accused in group[1]) \
             and len(members) == len(group[1])
     ok = after(results) and ok

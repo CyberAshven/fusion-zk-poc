@@ -169,7 +169,7 @@ res.append(ok("and eight if no other one has it", deliver(lambda url, n: True, "
 def component(kind, size, more={}):
     value = {"input": 2**60 - 1, "output": 1 - 2**60, "blank": 0}[kind]
     return {"t": "component", "kind": kind, "digits": "1" * 80, "value": value, "P": "ab" * 32,
-            "spend": "cd" * 32 * (kind == "input"), "proof": bytes(size * 128), **more}
+            "spend": "cd" * 32 * (kind == "input"), "proof": bytes(32 + size * 64), **more}
 p, kinds = player(3), ("input", "output", "blank"); p.round, p.room = b"k"*32, "00"*32
 size = lambda m: len(json.dumps(p.sealed(r.Key(), m, lane=0)))
 res.append(ok("an input, an output and a blank are equally long, for 2 to 10 players and 4 to 23 slots",
@@ -182,7 +182,32 @@ res.append(ok("a component arrives as it was sent",
 p.names, p.packets, m = [p.me], [], component("input", 12); e = {"pubkey": p.me}
 res.append(ok("one with too much in front of the proof is refused, and so is a proof that is cut off or in the text",
     all(fails(lambda: p.handle(e, bad))
-        for bad in ({**m, "more": "x" * r.HEAD}, {**m, "proof": bytes(1535)}, {**m, "proof": "00"},
+        for bad in ({**m, "more": "x" * r.HEAD}, {**m, "proof": bytes(32 + 12 * 64 - 1)}, {**m, "proof": "00"},
                     {**m, "proof": [0] * 128}, {k: v for k, v in m.items() if k != "proof"}))
     and not p.packets and p.handle(e, m) and len(p.packets) == 1))
+# permessage-deflate negotiation and plain-relay fallback
+import base64, socket, threading
+big = r.make_event(r.Key(), r.KIND, [["p", "aa" * 32]], base64.b64encode(secrets.token_bytes(16384)).decode())
+raw_len = len(json.dumps(["EVENT", "sub", big], separators=(",", ":")).encode())
+relay = r.built_in_relay()
+ws_sub = r.Socket.connect(relay, 0); ws_pub = r.Socket.connect(relay, 0)
+ws_sub.send(["REQ", "sub", {"kinds": [r.KIND], "#p": ["aa" * 32]}])
+time.sleep(0.05)
+ws_pub.send(["EVENT", big])
+got_ok, got_ev = ws_pub.recv(), ws_sub.recv()
+res.append(ok("permessage-deflate negotiates and shrinks encrypted events on the wire",
+    ws_sub.deflate and ws_pub.deflate and got_ok[0] == "OK" and got_ev[2] == big and ws_sub.wire_in < raw_len * 0.85))
+ws_sub.close(); ws_pub.close()
+srv = socket.create_server(("127.0.0.1", 0))
+def plain_serve():
+    conn, _ = srv.accept()
+    pw = r.Socket(conn, False)
+    while pw.file.readline().strip(): pass
+    conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+    msg = pw.recv(); pw.send(["ECHO", msg]); pw.close()
+threading.Thread(target=plain_serve, daemon=True).start()
+ws_plain = r.Socket.connect(f"ws://127.0.0.1:{srv.getsockname()[1]}", 0)
+ws_plain.send(["PING", 1]); echoed = ws_plain.recv(); ws_plain.close(); srv.close()
+res.append(ok("falls back to uncompressed WebSocket when a relay does not offer deflate",
+    not ws_plain.deflate and echoed == ["ECHO", ["PING", 1]]))
 print(sum(res), "of", len(res)); sys.exit(not all(res))
